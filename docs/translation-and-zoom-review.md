@@ -1,0 +1,272 @@
+# Translation pass and zoom review
+
+Implementation plan for two independent, opt-in passes that run after the
+existing analysis: a text-only translation of the transcription, and a
+second look at hard-to-read regions of a page at full resolution.
+
+**Target:** 0.10.0 (translation) and 0.11.0 (zoom review) · **Scope:** 2 parts,
+shippable separately · **Breaking changes:** none. Both are off by default and
+add only optional record keys, so `_NDJSON_SCHEMA_VERSION` stays at 3 under the
+rule at `cli.py:118`.
+
+The two in one sentence each. **Part A** (ship first): `--translate LANG` makes
+one extra text-only model call per group that turns the finished transcription
+into the target language and stores it beside the transcription, never in
+place of it. **Part B**: `--zoom-review auto` lets the first pass flag regions
+it could not read, crops those regions from the original file at native
+resolution, and makes one extra call per flagged page that may correct the
+transcription.
+
+---
+
+## 1. What exists today
+
+- **One call per group, or chunks plus consolidation.** `analyze_photo`
+  (`core.py:1018`) and `analyze_group_parts` (`core.py:1710`) build data URLs
+  with `utils.build_data_url_and_size`, call `api.call_model`, and parse one
+  `result` block. Groups over `max_images_per_call` are chunked and reconciled
+  by a text-only consolidation call (`_run_consolidation`, `core.py:1941`).
+  That consolidation call is the existing model for "a second, text-only pass
+  with its own prompt file", and Part A copies its shape.
+- **Images are downscaled before the model sees them.** `Config.max_edge`
+  defaults to 1024 (`utils.py:264`). The sample register pages are 1500 x 2000
+  with up to 40 lines of script, so the first pass reads them at roughly 25 px
+  per line. That is the main reason a zoom pass will help, and it means the
+  crops must come from the file on disk, not from the downscaled data URL.
+- **Transcription is kept apart from interpretation.** `caption` and
+  `transcriptions` (a map keyed by part label) are verbatim; `ai_caption` is
+  analysis. The consolidation prompt forbids translating or correcting a
+  transcription. Both parts below keep that separation.
+- **Uncertainty already has a syntax.** `instructions_front_back.txt:160`
+  defines `[?]`, `[illegible]`, `[illegible ~N words]`, `[remainder illegible]`
+  and bracketed guesses such as `[Dec. 13? 1925?]`. Part B uses these as its
+  trigger instead of inventing a confidence score.
+- **Outputs.** The record goes to stdout/NDJSON, optionally to the image's
+  tags (`canonical.py`, `-w`), and optionally to a Markdown sidecar
+  (`doc_sidecar._build_body`) that prints `## Transcription — <part label>`.
+
+## 2. What the sample pages need
+
+The 19 photos are 18th-century Flemish orphan-chamber registers (Camerlynckx,
+Leffinghe, Ghistele, Middelkerke, Oudenburgh, Schoore), about 1726 to 1789.
+They set these requirements:
+
+| Seen in the samples | Consequence |
+| --- | --- |
+| Dense pages, small script, phone photos | Zoom crops must be cut from the original file at native resolution |
+| One page photographed sideways (Oostende, fol. 99), with no EXIF rotation | The first pass must report each image's rotation so crops are turned upright |
+| Bleed-through, and the facing page visible in the gutter | The zoom prompt must say to read only the page already transcribed |
+| Marginal notes and later additions in other hands | Regions must be able to sit outside the main text block |
+| Sums such as `£ 169: 10: 10 ½ gr`, Roman-numeral ages, abbreviations (`fs`, `xbre`, `gbre`) | Translation keeps figures as written and glosses them, and does not convert |
+| Names of people, parishes and aldermen on every line | Translation keeps names exactly as transcribed |
+
+## 3. Part A: translation pass (0.10.0)
+
+### Behaviour
+
+```bash
+photokin register/ -rs --translate en
+```
+
+After a group's transcription is final (after consolidation, and after zoom
+review when both are on), photokin makes one text-only call carrying the
+part-labelled transcriptions and returns a translation per part. Groups with
+no transcribed text make no call. A part already in the target language is
+returned as skipped, not echoed.
+
+### Record shape
+
+Two optional keys, mirroring `transcriptions`:
+
+```json
+"translations": { "Page 1": "Marie, aged 10 years, Pieter about ..." },
+"translation": {
+  "target_language": "en",
+  "source_language": "nl",
+  "notes": ["'voogden': sworn guardians appointed by the orphan chamber"]
+}
+```
+
+`caption`, `transcriptions` and `ai_caption` are not touched. Keys in
+`translations` are validated against the group's part labels the same way
+`_normalize_transcriptions` does; an unmatched key is dropped with a warning.
+
+### Where it is written
+
+- **NDJSON / JSON:** always, when the flag is on.
+- **Markdown sidecar:** a `## Translation (<language>) — <part label>` section
+  after the transcription, and `translation_language` in the frontmatter.
+- **Image tags (`-w`):** not written in this release. See open question 1.
+
+### Prompt
+
+A new `prompts_photo_ai/translation.txt`, sent the way `consolidation.txt` is,
+after the shared prompt bundle so PHOTO_CONTEXT (family names, places) applies.
+Its rules:
+
+- Translate meaning faithfully and completely, part by part, keeping
+  paragraph breaks and the bracket section labels.
+- Copy personal and place names exactly as transcribed.
+- Carry every uncertainty marker through unchanged. Never resolve a `[?]`.
+- Keep dates, sums and numerals as written; a gloss goes in brackets after
+  them, for example `xbre [December]`.
+- Period or legal terms with no clean equivalent go in `notes`, once each.
+- The input is text only. Do not add anything the transcription does not say.
+
+### Code changes
+
+| File | Change |
+| --- | --- |
+| `utils.py` | `Config.translate_to: str \| None = None` |
+| `cli.py` | `--translate LANG`; plan line in `--dry-run` and `--print-config` (one extra call per group with text) |
+| `core.py` | `_run_translation(...)` beside `_run_consolidation`, sharing its tolerant parse and failure handling (a failed translation logs and leaves the record otherwise intact); called from `analyze_photo` and `analyze_group_parts`; usage added through `_sum_usages` |
+| `prompts_photo_ai/translation.txt` | new |
+| `doc_sidecar.py` | translation section and frontmatter key |
+| `docs/document-mode-contract.md`, both READMEs, `CHANGELOG.md` | document the flag and keys (`test_docs_alignment` enforces the flag) |
+| `tests/test_translation_pass.py` | new: label validation, empty-text skip, failure leaves record intact, sidecar rendering, usage summing, flag off makes no call |
+
+A group whose transcription is too long for one reply is split by part into
+several translation calls using `chunking.partition_parts`.
+
+### Translating an earlier run
+
+Phase 2 of Part A, after the inline pass works: `--translate en` with
+`--from-results run.ndjson` reads the `transcriptions` out of a previous
+results file and makes only the translation calls, with no image calls. The
+results file is the right source because it holds the per-part map and the
+part labels; image tags hold only the flattened caption. See open question 2.
+
+## 4. Part B: zoom review (0.11.0)
+
+### Step 0: measure before building
+
+Run the 19 sample pages three ways and compare against a hand-checked
+transcription of two or three of them:
+
+1. Today's default (`--max-edge 1024`).
+2. `--max-edge 2000` with nothing else changed.
+3. Full-width strips at native resolution, cut by hand.
+
+If run 2 closes most of the gap, the cheaper fix is a higher default
+`max_edge` for text-heavy groups, and zoom review becomes the remedy only for
+what is left. Providers also downscale large images themselves, so run 3 shows
+the ceiling that only crops can reach. This step needs an API key and decides
+the defaults below.
+
+### Flow
+
+```
+first pass  ->  flagged regions  ->  crop from original  ->  review call  ->  edits applied
+```
+
+1. **Flag.** With `--zoom-review auto`, the first-pass prompt gains one
+   optional output key:
+
+   ```json
+   "review_regions": [
+     {"part": "Page 1", "top": 0.42, "bottom": 0.50, "reason": "faded sum and alderman names"}
+   ],
+   "image_rotation": {"Page 1": 90}
+   ```
+
+   Regions are **full-width horizontal bands**, given as fractions of page
+   height. Models place a vertical position far more reliably than a tight
+   box, handwriting runs in lines, and a full line gives the context needed
+   to read one word in it. A margin note is flagged with an optional
+   `left`/`right`. The model is told to flag where it used an uncertainty
+   marker or a bracketed guess, and where it read names or figures it is not
+   sure of.
+
+2. **Trigger without a flag.** A part whose transcription contains
+   uncertainty markers but came back with no regions gets its whole page
+   split into overlapping bands. This keeps the feature working on models
+   that ignore the new key.
+
+3. **Crop.** A new `utils.crop_region_data_url(path, band, rotation,
+   jpeg_quality)` opens the original through `_open_image`, rotates, pads the
+   band by a fixed margin, merges overlapping bands, and encodes without
+   downscaling. `--zoom-max-regions N` (default 6 per page) caps the count;
+   the widest-uncertainty bands win.
+
+4. **Review call.** One call per flagged page: the downscaled page for
+   orientation, the labelled crops, and that part's first-pass transcription.
+   New prompt `zoom_review.txt`. The reply is a list of edits, not a new
+   transcription:
+
+   ```json
+   {"edits": [{"region": 2, "find": "pieter [?]", "replace": "pieter de Schepper"}]}
+   ```
+
+5. **Apply.** An edit is applied only when `find` occurs exactly once in that
+   part's transcription. Anything else is logged and dropped. The review
+   call can therefore fix what it was shown and cannot lose or rewrite text
+   it was not shown. The caption is re-synthesized from the corrected parts
+   with `_synthesize_caption`.
+
+6. **Record.** An optional `zoom_review` key lists the regions, the edits
+   applied and the edits rejected, so every change to a transcription is
+   auditable. The sidecar frontmatter gains `zoom_reviewed: true`. With `-v`
+   the crops are saved in the debug folder.
+
+### Order of passes
+
+```
+chunk calls -> zoom review (per page) -> consolidation -> translation -> merge / emit
+```
+
+Zoom review runs before consolidation and translation so both read the
+corrected text.
+
+### Cost
+
+At most one extra call per page, and only for pages with flagged regions or
+uncertainty markers. `--dry-run` reports the worst case (one per page). Crops
+count against `max_images_per_call`.
+
+### Code changes
+
+| File | Change |
+| --- | --- |
+| `utils.py` | `Config.zoom_review`, `Config.zoom_max_regions`; `crop_region_data_url` |
+| `cli.py` | `--zoom-review {off,auto}`, `--zoom-max-regions N`; plan lines |
+| `core.py` | `_normalize_review_regions`, `_run_zoom_review`, `_apply_review_edits`; hook in `_analyze_parts_once` and `analyze_photo` |
+| `prompts_photo_ai/output_format.txt`, `instructions_front_back.txt` | the optional `review_regions` / `image_rotation` keys, included only when the flag is on |
+| `prompts_photo_ai/schema/photo_analysis.schema.json` | the two optional properties |
+| `prompts_photo_ai/zoom_review.txt` | new |
+| `doc_sidecar.py`, docs, READMEs, `CHANGELOG.md` | as for Part A |
+| `tests/test_zoom_review.py` | new: band padding and merging, rotation, region cap, edit applied on a unique match, edit rejected on zero or several matches, marker-triggered fallback, flag off sends the unchanged prompt |
+
+## 5. Risks
+
+- **A review edit makes a transcription worse.** A crop without context can
+  be misread with more confidence. Mitigations: the whole page rides along,
+  edits are recorded, and the prompt says to leave the marker in place when
+  the crop does not settle it.
+- **Model-reported positions are wrong.** Bands are padded, and the
+  marker-triggered fallback covers the whole page.
+- **Translation presented as source.** It lives under its own keys and its
+  own sidecar heading and is never merged into `caption`.
+- **Strict-schema providers.** New optional keys must pass OpenAI strict
+  mode the way `transcriptions` and `proposed_new_keywords` already do.
+- **Cost surprise on large folders.** Both flags are off by default and both
+  appear in the `--dry-run` plan.
+
+## 6. Open questions
+
+1. **Should `-w` put the translation in the image file?** Recommended: not in
+   0.10.0. Later options are appending it to the AI block in `UserComment`,
+   or writing a language alternative of `XMP-dc:Description`.
+2. **What should after-the-fact translation read?** Recommended: a previous
+   results NDJSON. The alternative is the Markdown sidecars, which works
+   without a saved results file but only for runs that used `-s`.
+3. **One target language, or several per run?** Recommended: one.
+
+## 7. Build order
+
+1. Part A inline pass, sidecar section, tests, docs. Release 0.10.0.
+2. Part A `--from-results`.
+3. Part B step 0 measurement on the sample pages; settle the band defaults
+   and whether `max_edge` should rise for text-heavy groups.
+4. Part B flagging and cropping, with crops dumped under `-v` and no review
+   call yet, to check band placement by eye.
+5. Part B review call, edit application, tests, docs. Release 0.11.0.
