@@ -3290,16 +3290,20 @@ def _run_from_results(args: argparse.Namespace) -> None:
         batch_id=args.batch_id,
     ):
         _exit_with_usage_error(*cli_messages.every_write_failed())
-    if outcome["groups_failed"] and not outcome["groups_translated"]:
+    if outcome["groups_failed"] and not (outcome["groups_translated"] or outcome["groups_partial"]):
         _exit_with_usage_error(*cli_messages.every_translation_failed())
     logger.info(
-        "Translated %d group(s); %d failed.", outcome["groups_translated"], outcome["groups_failed"]
+        "Translated %d group(s); %d only partly; %d failed.",
+        outcome["groups_translated"],
+        outcome["groups_partial"],
+        outcome["groups_failed"],
     )
     if _active_run_envelope is not None:
         _active_run_envelope.append(
             {
                 "run": "cancelled" if outcome["cancelled"] else "complete",
                 "groups_translated": outcome["groups_translated"],
+                "groups_partial": outcome["groups_partial"],
                 "groups_failed": outcome["groups_failed"],
             }
         )

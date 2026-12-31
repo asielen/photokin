@@ -154,6 +154,13 @@ _UNDATED_AI_MARKER = "[AI Analysis]:"
 #: whose ``translations`` map covers the whole group.
 FILE_TRANSLATION_KEY = "_file_translation"
 
+#: The longest translation a UserComment carries, in characters. A longer one is
+#: left out whole. The comment is stored at up to two bytes per character and
+#: shares one 64 KB EXIF block with every other EXIF tag and the thumbnail; past
+#: that ExifTool splits the block in a way most readers do not understand, and
+#: reports only a minor warning.
+MAX_COMMENT_TRANSLATION_CHARS = 12_000
+
 #: A run of line breaks inside a keyword, folded to one space: ExifTool takes
 #: arguments one per line once they travel as an argument file.
 LINE_BREAKS_RE = re.compile(r"[\r\n]+")
@@ -345,11 +352,16 @@ def _translation_section(meta: dict[str, Any]) -> str | None:
 
     Returns:
         ``[Translation (<language>)]`` on its own line followed by the text, or
-        ``None`` when the file has no translation of its own.
+        ``None`` when the file has no translation of its own or one longer
+        than :data:`MAX_COMMENT_TRANSLATION_CHARS`.
     """
     text = _clean_str(meta.get(FILE_TRANSLATION_KEY))
     details = meta.get("translation")
-    if text is None or not isinstance(details, dict):
+    if (
+        text is None
+        or len(text) > MAX_COMMENT_TRANSLATION_CHARS
+        or not isinstance(details, dict)
+    ):
         return None
     return f"[Translation ({details.get('target_language')})]\n{text}"
 

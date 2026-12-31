@@ -31,6 +31,23 @@ All notable changes to this project are documented here, in the style of
   `files` map with each file's `group`, plus the `id`, `source_path`,
   `sidecar_path` and `write: false` its manifest item set. An `.ndjson`
   record gains `sidecar_path` when the manifest set one.
+- **A failed translation never costs the analysis.** A timeout, a lost
+  connection or an unusable reply on the translation call is logged, and the
+  record is emitted without a translation. A document only partly translated
+  keeps what came back, names the missing parts in a warning, and is
+  translated again when `--from-results` is run on the output; that run's
+  `complete` record counts `groups_translated`, `groups_partial` and
+  `groups_failed`.
+- **A long translation stays out of the image file.** One over 12,000
+  characters is left out of `EXIF:UserComment`, with a warning, so the
+  comment cannot push a JPEG's EXIF block past 64 KB. It stays in the
+  results and the Markdown sidecar.
+
+### Fixed
+
+- **A lost connection during the consolidation call no longer fails the
+  group.** A large document's chunk answers are kept, as they already were
+  for other consolidation failures.
 
 ## [0.9.1]
 

@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from photokin import core, utils
 from photokin.canonical import (
     CANONICAL_DESCRIPTION_TAG,
@@ -232,9 +234,13 @@ def test_with_the_pass_off_a_stray_translation_is_not_written(tmp_path: Path) ->
     assert _translations_in(comments) == {"p.jpg": None}
 
 
-def test_an_earlier_translation_is_not_forwarded_to_the_model() -> None:
-    comment = "My note\n\n[AI Analysis on 2026-01-02]: A letter.\n\n[Translation (en)]\nDear Jan"
+@pytest.mark.parametrize("language", ["en", "Chinese (Simplified)"])
+def test_an_earlier_translation_is_not_forwarded_to_the_model(language: str) -> None:
+    comment = _comment(_meta("Dear Jan", "My note", translation={"target_language": language}))
 
-    forwarded = utils.TRANSLATION_SECTION_RE.split(comment, maxsplit=1)[0].strip()
+    forwarded = utils.combine_group_metadata(
+        [{"path": "a.jpg", "metadata": {"userComment": comment}}]
+    )
 
-    assert forwarded == "My note\n\n[AI Analysis on 2026-01-02]: A letter."
+    assert f"[Translation ({language})]" in comment
+    assert forwarded["userComment"] == f"My note\n\n{_AI}"

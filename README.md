@@ -449,6 +449,8 @@ photokin register/ -rs --translate en
 
 Once a group's transcription is final, photokin makes one more text-only call for it. No images are sent, and a group with no transcribed text makes no call, so the extra cost is one text-only call per group with text. A very long document (over about 12,000 characters of transcription) is translated in several calls, split between pages. `caption` and `transcriptions` are never altered: the translation is always stored beside them.
 
+A failed translation call never costs you the analysis. If the call times out, loses its connection or comes back unusable, photokin logs a warning and the record is emitted as it would have been without `--translate`. If only some parts of a long document came back, the record holds those and the warning names the missing ones.
+
 Each record of a translated group gains two keys:
 
 - `translations`: a map from part label (`"Front"`, `"Back"`, `"Page 1"`, ...) to that part's translation.
@@ -458,7 +460,7 @@ The translation lands in three places:
 
 - The JSON or NDJSON output, always.
 - The Markdown sidecar, when one is written, as a `## Translation (<language>) — <part label>` section.
-- With `-w`, the AI block of `EXIF:UserComment`, as a `[Translation (<language>)]` section after the AI analysis. Your own note above the block is left alone. A later `-w` run without `--translate` rewrites the whole block and so removes the translation from the file.
+- With `-w`, the AI block of `EXIF:UserComment`, as a `[Translation (<language>)]` section after the AI analysis. Your own note above the block is left alone. A later `-w` run without `--translate` rewrites the whole block and so removes the translation from the file. A translation longer than 12,000 characters is left out of the file's comment, with a warning, because a larger comment can push a JPEG's EXIF block past the 64 KB it can hold; it stays in the results and the sidecar.
 
 `--translate` needs a model call, so it is refused beside `--generate-manifest` and the rename modes.
 
@@ -476,7 +478,9 @@ No image is sent. There is one text-only call per group, however many files shar
 
 - Records with no transcribed text, and error records.
 - Records already translated into the same `LANG`. A translation into another language is replaced. `en` and `English` count as different, so use the same spelling each time.
-- Every record of a group whose call failed. Run the command again on the output to retry only those. If every call failed, the run exits 2.
+- Every record of a group whose call failed, including one that timed out. The run goes on to the next group. Run the command again on the output to retry only those. If every call failed, the run exits 2.
+
+A group that came back only partly translated keeps the parts it got and is translated again, whole, the next time you run the command on the output. The closing log line counts the three outcomes: `Translated 12 group(s); 1 only partly; 0 failed.` The run's `complete` record carries the same counts as `groups_translated`, `groups_partial` and `groups_failed`.
 
 Three flags act on every record that holds the translation when the run ends, including one translated earlier:
 

@@ -21,6 +21,7 @@ Code map:
 import json
 import logging
 import os
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -58,6 +59,8 @@ class ResultFile:
         group_name: The group's key, or ``None`` when the results do not say.
         line: The whole NDJSON record, or ``None`` for an aggregate document.
         changed: Whether a translation was added.
+        length_checked: Whether the translation has been checked against the
+            longest a UserComment carries, which is logged once.
     """
 
     path: str
@@ -66,9 +69,10 @@ class ResultFile:
     group_name: str | None
     line: dict[str, Any] | None = None
     changed: bool = False
+    length_checked: bool = False
 
-    def is_translated_into(self, language: str) -> bool:
-        """Report whether the record already holds a translation into ``language``."""
+    def holds_translation_into(self, language: str) -> bool:
+        """Report whether the record holds a translation into ``language``, even of some parts."""
         translation = self.result.get("translation")
         held = translation.get("target_language") if isinstance(translation, dict) else None
         return isinstance(held, str) and held.strip().casefold() == language.casefold()
@@ -88,16 +92,13 @@ class _GroupLayout:
         stem: The group's key.
         entries: One grouping entry per file of the group.
         slots: The group's slot assignment.
+        entry_of: Each stored file's own entry.
     """
 
     stem: str
     entries: list[dict]
     slots: core._GroupSlots
-
-    @cached_property
-    def by_path(self) -> dict[str, dict]:
-        """The first entry of each path."""
-        return {entry["path"]: entry for entry in reversed(self.entries)}
+    entry_of: dict[ResultFile, dict]
 
 
 @dataclass(eq=False)
@@ -113,8 +114,13 @@ class ResultGroup:
     parts: dict[str, str]
 
     def untranslated(self, language: str) -> list[ResultFile]:
-        """Return the files that hold no translation into ``language``."""
-        return [file for file in self.files if not file.is_translated_into(language)]
+        """Return the files with a part not yet translated into ``language``."""
+        return [
+            file
+            for file in self.files
+            if not file.holds_translation_into(language)
+            or core._unanswered_parts(self.parts, file.result)
+        ]
 
     @property
     def name(self) -> str:
@@ -129,12 +135,17 @@ class ResultGroup:
         back or a crop the manifest stated -- is in ``all_variant_files``. A
         page-named file in a group without ``pages`` was an album page, which
         is an object of its own rather than a page of one.
+
+        A path may be listed twice, as a photo and its Lightroom virtual copy
+        are, so each listing takes the next stored file of its path.
         """
         described = self.files[0].variant_files
         variants = described.get("variants") or [{"path": file.path} for file in self.files]
         crops = {path for paths in (described.get("crops") or {}).values() for path in paths}
         has_pages = bool(described.get("pages")) or not described
-        placements = {file.path: file.placement for file in self.files}
+        unplaced: defaultdict[str, list[ResultFile]] = defaultdict(list)
+        for file in reversed(self.files):
+            unplaced[file.path].append(file)
         sides = [
             {key: variant[key] for key in ("path", "is_back", "preferred") if key in variant}
             for variant in variants
@@ -151,9 +162,11 @@ class ResultGroup:
             )
         )
         entries: list[dict] = []
+        entry_of: dict[ResultFile, dict] = {}
         for variant, side in zip(variants, sides, strict=True):
             path = variant["path"]
-            item = {**placements.get(path, {}), **side, "group": stem}
+            listed = unplaced[path].pop() if unplaced[path] else None
+            item = {**(listed.placement if listed else {}), **side, "group": stem}
             if described:
                 item |= {"version": variant.get("version") or "", "is_crop": path in crops}
             entry = core._resolve_manifest_entry(item, log_overrides=False)
@@ -162,7 +175,10 @@ class ResultGroup:
             if entry["part_kind"] == "page" and not has_pages:
                 entry["part_kind"], entry["page_num"] = "none", None
             entries.append(entry)
-        return _GroupLayout(stem, entries, core._assign_group_slots(entries, stem, log=False))
+            if listed:
+                entry_of[listed] = entry
+        slots = core._assign_group_slots(entries, stem, log=False)
+        return _GroupLayout(stem, entries, slots, entry_of)
 
     def file_translation(self, file: ResultFile) -> str | None:
         """Return the translation of the text on one file's own part.
@@ -177,7 +193,7 @@ class ResultGroup:
         filled = slots.filled_paths
         transcriptions = file.result.get("transcriptions")
         return core._file_translation(
-            core._sent_part_label(self.layout.by_path[file.path], slots, filled),
+            core._sent_part_label(self.layout.entry_of[file], slots, filled),
             file.result.get("translations") or {},
             transcriptions if isinstance(transcriptions, dict) else {},
             len(filled) == 1,
@@ -221,8 +237,9 @@ def _group_files(files: list[ResultFile]) -> list[ResultGroup]:
 
     The list of the group's files that every record carries identifies the
     group. Without it, the run's name for the group does; without either, the
-    file stands alone. The text is part of the identity because two groups may
-    list the same single path, as Lightroom virtual copies of one file do.
+    file stands alone. Two groups may list the same path, as Lightroom virtual
+    copies of one file do, so the name and the text are part of the identity,
+    and a group takes a path only as often as it lists it.
 
     Args:
         files: The analyzed files, in stored order.
@@ -231,12 +248,14 @@ def _group_files(files: list[ResultFile]) -> list[ResultGroup]:
         The groups, in the order of their first file.
     """
     groups: dict[tuple, ResultGroup] = {}
+    seen: Counter[tuple] = Counter()
     for file in files:
         parts = core._translatable_parts(file.result)
         members = tuple(file.variant_files.get("all") or (file.group_name or file.path,))
-        groups.setdefault((members, tuple(parts.items())), ResultGroup([], parts)).files.append(
-            file
-        )
+        identity = (file.group_name, members, tuple(parts.items()))
+        repeat = seen[identity, file.path] // max(members.count(file.path), 1)
+        seen[identity, file.path] += 1
+        groups.setdefault((identity, repeat), ResultGroup([], parts)).files.append(file)
     return list(groups.values())
 
 
@@ -347,7 +366,7 @@ class TranslationPlan:
     Attributes:
         pending: The groups to translate, one call each.
         without_text: How many groups have no transcribed text.
-        already_translated: How many groups hold this language on every file.
+        already_translated: How many groups hold this language for every part.
     """
 
     pending: list[ResultGroup]
@@ -416,15 +435,20 @@ def _user_comment_patch(
 
     Returns:
         A canonical patch of that one tag; empty when the comment would not
-        change.
+        change. A translation too long for the comment is left out, which is
+        logged once per file.
     """
+    translation = group.file_translation(file)
+    if not file.length_checked:
+        core._warn_if_too_long_for_comment(file.path, translation)
+        file.length_checked = True
     meta = {key: file.result.get(key) for key in _AI_BLOCK_FIELDS}
     meta["userComment"] = own_comment
-    meta[FILE_TRANSLATION_KEY] = group.file_translation(file)
+    meta[FILE_TRANSLATION_KEY] = translation
     return build_canonical_patch(meta, config)[0]
 
 
-def _translate_group(group: ResultGroup, session: core._ModelSession) -> bool:
+def _translate_group(group: ResultGroup, session: core._ModelSession) -> str:
     """Translate one group and copy the answer to every file that lacks it.
 
     Args:
@@ -432,7 +456,8 @@ def _translate_group(group: ResultGroup, session: core._ModelSession) -> bool:
         session: The run's call state.
 
     Returns:
-        Whether a translation was made. When not, no record was changed.
+        The count of :func:`translate_results` the group belongs to. When it
+        is ``"groups_failed"``, no record was changed.
     """
     config = session.config
     pending = group.untranslated(config.translate_to or "")
@@ -440,7 +465,7 @@ def _translate_group(group: ResultGroup, session: core._ModelSession) -> bool:
     core.translate_record(answer, replace(session, source_path=pending[0].path))
     if "translation" not in answer:
         logger.warning("Group %s: not translated; its records are unchanged.", group.name)
-        return False
+        return "groups_failed"
     for file in pending:
         file.result.pop("translations", None)
         file.result.update(
@@ -459,8 +484,10 @@ def _translate_group(group: ResultGroup, session: core._ModelSession) -> bool:
         stored = (file.line.get("patch") or {}).get(CANONICAL_USER_COMMENT_TAG)
         if isinstance(stored, dict):
             user_text = split_user_comment(stored.get("value"))
+            del file.line["patch"][CANONICAL_USER_COMMENT_TAG]
             file.line["patch"] |= _user_comment_patch(group, file, user_text, config)
-    return True
+    missing = core._unanswered_parts(group.parts, answer)
+    return "groups_partial" if missing else "groups_translated"
 
 
 def translate_results(
@@ -474,13 +501,14 @@ def translate_results(
 
     One text-only call is made per group, or several for a very long one.
     Records with no text, error records and records that already hold the
-    language are left as they are, as is every record of a group whose call
-    failed. A translation into another language is replaced.
+    language for every part are left as they are, as is every record of a group
+    whose call failed. A translation into another language is replaced, and one
+    of only some parts is made again whole.
 
     Example:
         >>> stored = load_results("run.json")
         >>> translate_results(stored, Config(translate_to="en"))
-        {'groups_translated': 3, 'groups_failed': 0, 'cancelled': False}
+        {'groups_translated': 3, 'groups_partial': 0, 'groups_failed': 0, 'cancelled': False}
 
     Args:
         stored: The results.
@@ -491,7 +519,9 @@ def translate_results(
             records are passed on untranslated.
 
     Returns:
-        ``{"groups_translated": int, "groups_failed": int, "cancelled": bool}``.
+        ``{"groups_translated": int, "groups_partial": int, "groups_failed": int,
+        "cancelled": bool}``. A partial group is one some of whose parts got no
+        translation; it is in neither of the other counts.
 
     Raises:
         ProviderApiError: The error is one every later call would repeat, such
@@ -499,21 +529,18 @@ def translate_results(
     """
     pending = plan_translation(stored, config.translate_to or "").pending
     session = _open_session(config) if pending else None
-    translated = failed = 0
+    counts = {"groups_translated": 0, "groups_partial": 0, "groups_failed": 0}
     cancelled = False
 
     def _attempt(group: ResultGroup) -> None:
-        nonlocal translated, failed, cancelled
+        nonlocal cancelled
         cancelled = cancelled or (should_cancel is not None and should_cancel())
         if cancelled or session is None:
             return
         logger.info(
-            "Translating group %d of %d: %s.", translated + failed + 1, len(pending), group.name
+            "Translating group %d of %d: %s.", sum(counts.values()) + 1, len(pending), group.name
         )
-        if _translate_group(group, session):
-            translated += 1
-        else:
-            failed += 1
+        counts[_translate_group(group, session)] += 1
 
     if stored.document is not None:
         for group in pending:
@@ -529,7 +556,7 @@ def translate_results(
             if line_writer is not None:
                 changed = file is not None and file.changed
                 line_writer(utils.json_text(file.line) if file and changed else line)
-    return {"groups_translated": translated, "groups_failed": failed, "cancelled": cancelled}
+    return {**counts, "cancelled": cancelled}
 
 
 def _as_analyzed(config: utils.Config, result: dict[str, Any]) -> utils.Config:
@@ -568,14 +595,14 @@ def write_translated_sidecars(stored: StoredResults, config: utils.Config) -> No
     missing: list[str] = []
     for group in stored.groups:
         files = [
-            file for file in group.files if file.is_translated_into(config.translate_to or "")
+            file for file in group.files if file.holds_translation_into(config.translate_to or "")
         ]
         if not files:
             continue
         layout = group.layout
         sidecars = core._GroupSidecars.plan(layout.entries, layout.stem, layout.slots)
         for file in files:
-            entry = layout.by_path[file.path]
+            entry = layout.entry_of[file]
             if entry["sidecar_path"] or os.path.isfile(file.path):
                 sidecars.write(file.result, entry, _as_analyzed(config, file.result), written)
             else:
@@ -613,8 +640,8 @@ def propose_translation_writes(
         (group, file, entry)
         for group in stored.groups
         for file in group.files
-        if file.is_translated_into(config.translate_to or "")
-        and (entry := group.layout.by_path[file.path])["write"]
+        if file.holds_translation_into(config.translate_to or "")
+        and (entry := group.layout.entry_of[file])["write"]
     ]
     items: list[dict] = [{"path": file.path} for _group, file, _entry in targets]
     hydrator(items)

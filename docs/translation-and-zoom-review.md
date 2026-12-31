@@ -89,6 +89,10 @@ session showed:
 
 ## 4. Part A: translation pass (0.10.0)
 
+**Status: built and released in 0.10.0.** The README section "Translating
+the transcription" is the user documentation; what follows is the design as
+built. Part B is not started.
+
 ### Behaviour
 
 ```bash

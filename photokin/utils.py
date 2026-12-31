@@ -239,8 +239,9 @@ def has_reviewed_date_keyword(keywords: list[str] | None) -> bool:
 #: The translation section a ``--translate -w`` run closes a file's
 #: ``EXIF:UserComment`` with (``canonical._translation_section``). Everything
 #: from its heading on is dropped from the comment forwarded to the model, so an
-#: earlier run's translation is never read back as evidence about the image.
-TRANSLATION_SECTION_RE = re.compile(r"^\[Translation \([^)\n]*\)\][ \t]*$", re.MULTILINE)
+#: earlier run's translation is never read back as evidence about the image. The
+#: language may hold brackets of its own, as in "Chinese (Simplified)".
+TRANSLATION_SECTION_RE = re.compile(r"^\[Translation \(.*\)\][ \t]*$", re.MULTILINE)
 
 @dataclass
 class Config:

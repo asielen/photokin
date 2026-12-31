@@ -278,7 +278,7 @@ def test_a_group_of_several_files_takes_one_call(photokin: _Cli) -> None:
 
 
 def test_records_with_nothing_to_translate_pass_through_verbatim(photokin: _Cli) -> None:
-    done = {"target_language": "EN", "source_language": "nl", "notes": []}
+    done = {"target_language": "EN", "source_language": "en", "skipped_parts": ["Front"]}
     kept = [
         _stored("/x/blank.jpg", caption="[No text visible]"),
         {"path": "/x/bad.jpg", "status": "error", "error": {"type": "rate_limit"}},
@@ -471,7 +471,7 @@ def test_the_results_file_cannot_be_the_output(
 def test_dry_run_plans_the_calls_and_writes_nothing(
     photokin: _Cli, caplog: pytest.LogCaptureFixture
 ) -> None:
-    done = {"target_language": "en"}
+    done = {"target_language": "en", "skipped_parts": ["Front"]}
     source = _write_lines(
         photokin.folder / "run.ndjson",
         _stored("/x/a.jpg", transcriptions={"Front": "a"}),
@@ -656,7 +656,12 @@ def test_the_library_translates_a_loaded_file_in_place(photokin: _Cli) -> None:
     with _provider_stubbed(photokin.reply):
         outcome = results_translation.translate_results(stored, utils.Config(translate_to="en"))
 
-    assert outcome == {"groups_translated": 1, "groups_failed": 0, "cancelled": False}
+    assert outcome == {
+        "groups_translated": 1,
+        "groups_partial": 0,
+        "groups_failed": 0,
+        "cancelled": False,
+    }
     assert stored.document is not None
     (result,) = stored.document["results"].values()
     assert result["translations"]["Front"] == "EN Beste Jan"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 
 class ProviderApiError(RuntimeError):
     """Normalized provider API error for shared pipeline handling.
@@ -36,6 +38,39 @@ class ProviderApiError(RuntimeError):
         self.status_code = status_code
         self.provider_message = provider_message
         self.retry_after = retry_after
+
+
+#: The errors a failed connection raises that some adapters pass on unwrapped,
+#: by module. ``httpx`` is there for the SDK versions that let its own errors
+#: through while a reply streams.
+_TRANSPORT_ERRORS = (
+    ("anthropic", "APIConnectionError"),
+    ("openai", "APIConnectionError"),
+    ("httpx", "TransportError"),
+)
+
+
+def failed_call_types() -> tuple[type[Exception], ...]:
+    """Return the exceptions that mean a call failed, wrapped by its adapter or not.
+
+    The unwrapped ones are a lost connection and a timeout.
+
+    Every provider SDK is optional, and only one that is loaded can have raised,
+    so the classes are looked up rather than imported.
+
+    Example:
+        >>> try:
+        ...     raise TimeoutError
+        ... except failed_call_types():
+        ...     print("failed")
+        failed
+
+    Returns:
+        :class:`ProviderApiError`; ``OSError``, which covers the built-in
+        timeout and connection errors; and the loaded SDKs' own.
+    """
+    loaded = (getattr(sys.modules.get(module), name, None) for module, name in _TRANSPORT_ERRORS)
+    return (ProviderApiError, OSError, *(cls for cls in loaded if cls is not None))
 
 
 def extract_provider_message(exc: Exception) -> str | None:

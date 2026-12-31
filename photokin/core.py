@@ -76,16 +76,17 @@ from pathlib import Path
 from dataclasses import dataclass
 from datetime import date
 from types import SimpleNamespace
-from typing import Callable, Dict, Any, List
+from typing import Callable, Dict, Any, Iterable, List
 from copy import deepcopy
 
 from . import chunking, doc_sidecar, utils
 from .api import call_model, extract_output_text, get_response_model
-from .errors import ProviderApiError, SELF_EXPLANATORY_ERROR_TYPES
+from .errors import ProviderApiError, SELF_EXPLANATORY_ERROR_TYPES, failed_call_types
 from .merge import merge_record_with_original as merge_metadata
 from .canonical import (
     AI_ANALYSIS_MARKER_RE,
     FILE_TRANSLATION_KEY,
+    MAX_COMMENT_TRANSLATION_CHARS,
     build_canonical_patch,
     canonical_values_from_metadata,
     canonical_values_from_patch,
@@ -1097,7 +1098,8 @@ def _run_text_pass(
 
     No images are re-sent: the transcriptions are the evidence. A failure here
     must not cost the group its analysis, so an unusable reply ends in ``None``
-    and a log line rather than an exception -- by the time a text pass runs the
+    and a log line rather than an exception, and so does a lost connection or a
+    timeout, which some adapters do not wrap -- by the time a text pass runs the
     group holds a complete, paid-for answer, and an error escaping to the batch
     loop's failure handler would throw all of it away. That includes a
     credential or model error that is fatal to the RUN: the next group's first
@@ -1142,16 +1144,17 @@ def _run_text_pass(
         )
         usage = utils.extract_usage(resp)
         raw = extract_output_text(resp, provider=session.provider)
-    except ProviderApiError as exc:
-        if resp is not None and not text_pass.survives_refused_reply:
-            raise
-        if session.only_text_passes and _is_run_fatal(exc):
+    except failed_call_types() as exc:
+        if isinstance(exc, ProviderApiError) and (
+            (resp is not None and not text_pass.survives_refused_reply)
+            or (session.only_text_passes and _is_run_fatal(exc))
+        ):
             raise
         logger.warning(
             "Group %s: the %s pass could not be made (%s: %s); %s and no work is lost.",
             session.group_label,
             name,
-            exc.error_type,
+            _normalized_error_payload(exc)["type"],
             exc,
             fallback,
         )
@@ -1203,6 +1206,17 @@ _TRANSLATION_CALL_MAX_CHARS = 12_000
 #: Labels a transcription that exists only as the group's whole caption.
 _WHOLE_CAPTION_LABEL = "Full text"
 
+#: The label that opens one part's section of a caption: a part label
+#: (:func:`part_label_for_slot`) or ``Photo``, with at most a number or variant
+#: letter and ``Back`` after it, so that a bracketed remark such as
+#: "[Note in pencil: ...]" is text. Unlike :data:`_CAPTION_LABEL_RE` it knows
+#: the pages, since here a section is only looked into, never merged.
+_SECTION_LABEL_RE = re.compile(
+    r"^[ \t]*\[(?:Page \d+|Negative|Unattributed|(?:Photo|Front|Back|Black and White|Cover"
+    r"|Folder|Mount|Envelope|Note|Sleeve)(?: (?:\d+|[a-z]))?(?: Back)?)\]",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def _translatable_parts(record: dict[str, Any]) -> dict[str, str]:
     """Return a record's transcribed text by part label, without the empty parts.
@@ -1213,8 +1227,10 @@ def _translatable_parts(record: dict[str, Any]) -> dict[str, str]:
     Returns:
         The ``transcriptions`` entries that hold text or, on a record without
         that map, the whole ``caption`` under :data:`_WHOLE_CAPTION_LABEL`.
-        Empty when nothing was transcribed; a placeholder such as
-        ``[No text visible]`` counts as nothing.
+        Empty when nothing was transcribed. A part counts as empty when every
+        labelled section of it is blank or a placeholder such as
+        ``[No text visible]``; any other part is returned whole, labels and
+        placeholders included.
     """
     parts = _normalize_transcriptions(record.get("transcriptions")) or (
         _normalize_transcriptions({_WHOLE_CAPTION_LABEL: record.get("caption")}) or {}
@@ -1222,8 +1238,39 @@ def _translatable_parts(record: dict[str, Any]) -> dict[str, str]:
     return {
         label: text
         for label, text in parts.items()
-        if not _is_empty_caption_body(_strip_empty_caption_sections(text))
+        if not all(map(_is_empty_caption_body, _SECTION_LABEL_RE.split(text)))
     }
+
+
+def _clear_translation(record: dict[str, Any]) -> None:
+    """Drop a record's translation keys, in place.
+
+    Nothing filters a reply down to the schema's keys, so an analysis reply may
+    hold these already. Only what :func:`translate_record` writes is one.
+
+    Args:
+        record: An analysis record.
+    """
+    record.pop("translations", None)
+    record.pop("translation", None)
+
+
+def _unanswered_parts(parts: Iterable[str], record: dict[str, Any]) -> list[str]:
+    """Return the parts a record's translation says nothing about.
+
+    Args:
+        parts: The labels of the record's translatable parts.
+        record: An analysis record.
+
+    Returns:
+        The labels neither translated nor skipped as already in the language.
+    """
+    details = record.get("translation")
+    skipped = details.get("skipped_parts") if isinstance(details, dict) else None
+    answered = set(_normalize_transcriptions(record.get("translations")) or ())
+    if isinstance(skipped, list):
+        answered.update(label for label in skipped if isinstance(label, str))
+    return [label for label in parts if label not in answered]
 
 
 def _batch_parts_by_length(parts: dict[str, str], max_chars: int) -> list[dict[str, str]]:
@@ -1384,10 +1431,7 @@ def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
             a language.
     """
     language = (session.config.translate_to or "").strip()
-    # Nothing filters a reply down to the schema's keys, so an analysis reply
-    # may hold these already. Only what this pass writes is a translation.
-    record.pop("translations", None)
-    record.pop("translation", None)
+    _clear_translation(record)
     parts = _translatable_parts(record)
     if not parts:
         return
@@ -1423,13 +1467,6 @@ def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
 
     if usages:
         record["_usage"] = _usage_with_extra_calls(record.get("_usage"), usages)
-    unanswered = [label for label in parts if label not in translations and label not in skipped]
-    if unanswered:
-        logger.warning(
-            "Group %s: no translation came back for %s.",
-            session.group_label,
-            ", ".join(unanswered),
-        )
     if translations:
         record["translations"] = translations
     if translations or skipped:
@@ -1439,6 +1476,13 @@ def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
             "notes": list(dict.fromkeys(notes)),
             **({"skipped_parts": skipped} if skipped else {}),
         }
+    if unanswered := _unanswered_parts(parts, record):
+        logger.warning(
+            "Group %s: %sno translation came back for %s.",
+            session.group_label,
+            "only partly translated; " if "translation" in record else "",
+            ", ".join(unanswered),
+        )
 
 
 def _run_final_text_passes(record: dict[str, Any], session: _ModelSession) -> None:
@@ -1454,6 +1498,8 @@ def _run_final_text_passes(record: dict[str, Any], session: _ModelSession) -> No
     """
     if (session.config.translate_to or "").strip():
         translate_record(record, session)
+    else:
+        _clear_translation(record)
 
 
 def analyze_photo(
@@ -3991,6 +4037,24 @@ def _file_translation(
     return translations.get(part_label, sole if lone_image else None)
 
 
+def _warn_if_too_long_for_comment(path: str, translation: str | None) -> None:
+    """Say that a file's UserComment goes without its translation.
+
+    Args:
+        path: The file.
+        translation: The translation of the file's own part, or ``None``.
+    """
+    if translation is not None and len(translation) > MAX_COMMENT_TRANSLATION_CHARS:
+        logger.warning(
+            "%s: its translation is %d characters, over the %d a file's comment can safely "
+            "hold, so it is left out of EXIF:UserComment. The translation stays in the "
+            "results record and in the Markdown sidecar, when one is written.",
+            os.path.basename(path),
+            len(translation),
+            MAX_COMMENT_TRANSLATION_CHARS,
+        )
+
+
 def resolve_part_label(
     entry: dict,
     *,
@@ -5305,6 +5369,13 @@ def process_manifest_stream(
                     sidecars.write(merged, it, cfg, sidecar_written)
 
                 merged["_merge"] = report
+                file_translation = _file_translation(
+                    sent_label,
+                    group_translations,
+                    group_transcriptions,
+                    len(analyzed_paths) == 1,
+                )
+                _warn_if_too_long_for_comment(it["path"], file_translation)
                 # The UserComment is merged against this file's own comment,
                 # not the group's: variants share one AI block, but each keeps
                 # its own user text.
@@ -5312,12 +5383,7 @@ def process_manifest_stream(
                     {
                         **merged,
                         "userComment": own_meta.get("userComment"),
-                        FILE_TRANSLATION_KEY: _file_translation(
-                            sent_label,
-                            group_translations,
-                            group_transcriptions,
-                            len(analyzed_paths) == 1,
-                        ),
+                        FILE_TRANSLATION_KEY: file_translation,
                     },
                     cfg,
                 )
