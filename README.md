@@ -449,12 +449,12 @@ photokin register/ -rs --translate en
 
 Once a group's transcription is final, photokin makes one more text-only call for it. No images are sent, and a group with no transcribed text makes no call, so the extra cost is one text-only call per group with text. A very long document (over about 12,000 characters of transcription) is translated in several calls, split between pages. `caption` and `transcriptions` are never altered: the translation is always stored beside them.
 
-A failed translation call never costs you the analysis. If the call times out, loses its connection or comes back unusable, photokin logs a warning and the record is emitted as it would have been without `--translate`. If only some parts of a long document came back, the record holds those and the warning names the missing ones.
+A failed translation call never costs you the analysis. If the call times out, loses its connection or comes back unusable, photokin logs a warning and the record is emitted as it would have been without `--translate`. If some of a long document's calls failed, the record holds the parts that came back and the warning names the missing ones.
 
 Each record of a translated group gains two keys:
 
 - `translations`: a map from part label (`"Front"`, `"Back"`, `"Page 1"`, ...) to that part's translation.
-- `translation`: an object with `target_language`, `source_language` and `notes`, plus `skipped_parts` when some parts were not translated, such as one already in the target language.
+- `translation`: an object with `target_language`, `source_language` and `notes`, plus two lists of part labels that are present only when they hold something: `skipped_parts`, the parts the model chose not to translate, such as one already in the target language, and `unanswered_parts`, the parts the model was sent and returned nothing for, such as one that is only `[illegible]`.
 
 The translation lands in three places:
 
@@ -477,10 +477,12 @@ It reads both formats photokin writes, `.ndjson` and the aggregate `.json`, incl
 No image is sent. There is one text-only call per group, however many files share its transcription. These records are kept as they are, with no call:
 
 - Records with no transcribed text, and error records.
-- Records already translated into the same `LANG`. A translation into another language is replaced. `en` and `English` count as different, so use the same spelling each time.
+- Records already translated into the same `LANG`. A part in `skipped_parts` or `unanswered_parts` counts as done and is not sent again. A translation into another language is replaced. `en` and `English` count as different, so use the same spelling each time.
 - Every record of a group whose call failed, including one that timed out. The run goes on to the next group. Run the command again on the output to retry only those. If every call failed, the run exits 2.
 
-A group that came back only partly translated keeps the parts it got and is translated again, whole, the next time you run the command on the output. The closing log line counts the three outcomes: `Translated 12 group(s); 1 only partly; 0 failed.` The run's `complete` record carries the same counts as `groups_translated`, `groups_partial` and `groups_failed`.
+If three groups in a row fail to reach the provider, the connection is probably down, so the run stops making calls. The remaining records are passed on untranslated, the output is still written, `-s` and `-w` still act on what was translated, and the run exits 2. An error every call would repeat, such as a rejected key, also exits 2 and keeps the translations made before it, but `-s` and `-w` do not run. Either way, run the command again on the output to finish.
+
+When some of a long group's calls failed, the group is only partly translated: it keeps the parts it got, and the next time you run the command on the output only the missing parts are sent and added to them. The closing log line counts the three outcomes: `Translated 12 group(s); 1 only partly; 0 failed.` The run's `complete` record carries the same counts as `groups_translated`, `groups_partial` and `groups_failed`, plus `groups_not_attempted`, which is above 0 only when the run was cancelled or stopped early.
 
 Three flags act on every record that holds the translation when the run ends, including one translated earlier:
 
@@ -877,7 +879,7 @@ Whenever `--output-file` names a `.ndjson` destination, the file carries `run: .
 | `exiftool_apply` | After `-w` applies the changeset, if one was written | `summary`: files seen/written, tags written, errors, warnings |
 | `complete` | The run finished (whether or not every group succeeded — "every group failed" is not a fatal error in manifest mode; see [When calls fail](https://github.com/asielen/photokin/blob/v0.6.0/photokin/README.md#when-calls-fail)) | `items_recorded` (one per manifest item), `files_recorded` (one per file; fewer when items share a path), `groups_failed`, `files_unsent` |
 | `cancelled` | The run stopped early via `--cancel-file` (below) | Same fields, counting only what completed before the stop |
-| `fatal` | Any refusal or unrecoverable error, at any point after `start` | `error`: `{"type": ..., "message": ...}` |
+| `fatal` | Any refusal or unrecoverable error, at any point after `start` | `error`: `{"type": ..., "message": ...}`. When a `--from-results` run stopped because the connection looked down, `type` is `connection_lost` and the record also carries that run's `groups_*` counts |
 
 A run always ends with exactly one of `complete`, `cancelled`, or `fatal` — a caller can wait for any of the three as the definitive "done" signal, rather than inferring completion from the line count, which breaks the moment per-file emission ever changes shape (this happened once already, before the envelope existed). The one exception is a [`--from-results`](#translating-an-earlier-run---from-results) output, which also keeps the earlier run's envelope records; there, only the last one is this run's.
 

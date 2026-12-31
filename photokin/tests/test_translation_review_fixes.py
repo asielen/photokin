@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, Mock
 import pytest
 from PIL import Image
 
-from photokin import canonical, core, results_translation, utils
+from photokin import canonical, core, errors, results_translation, utils
+from photokin.errors import ProviderApiError
 from photokin.tests.test_chunked_groups import (
     _Call,
     _chunk_reply,
@@ -29,6 +30,7 @@ from photokin.tests.test_translate_from_results import (
 )
 from photokin.tests.test_translation_pass import (
     _config,
+    _FakeSession,
     _is_translation,
     _only_record,
     _payload,
@@ -180,8 +182,10 @@ def test_a_group_with_every_part_answered_is_left_alone(
 def test_a_group_that_ends_partial_is_counted_apart_and_names_its_missing_parts(
     photokin: _Cli, caplog: pytest.LogCaptureFixture
 ) -> None:
+    long = {"Front": _TOO_LONG, "Back": "achter"}
+    photokin.reply = _replies(_record_reply(transcriptions=long))
     source = photokin.analyze("a.jpg", "a-back.jpg")
-    photokin.reply = _replies(_record_reply(), lambda _call: {"translations": {"Front": "f"}})
+    photokin.reply = _replies(_record_reply(), _failing_for_part("Back"))
 
     photokin.translate(source, "--output-file", "en.ndjson", "-s")
 
@@ -194,6 +198,350 @@ def test_a_group_that_ends_partial_is_counted_apart_and_names_its_missing_parts(
     assert last["run"] == "complete"
     assert (last["groups_translated"], last["groups_partial"], last["groups_failed"]) == (0, 1, 0)
     assert "## Translation (en)" in (photokin.folder / "scans" / "a.md").read_text("utf-8")
+
+
+def _failing_for_part(label: str) -> Callable[[_Call], Any]:
+    """Translate every call but the one that carries ``label``, whose reply is unusable."""
+    return lambda call: "" if label in _payload(call)["parts"] else _translate_all(call)
+
+
+def _translated_output(folder: Path, out: str) -> dict[str, dict[str, Any]]:
+    """The analysis records of an output file of either format, by file name."""
+    if out.endswith(".ndjson"):
+        return {name: line["result"] for name, line in _records(folder / out).items()}
+    results = json.loads((folder / out).read_text(encoding="utf-8"))["results"]
+    return {Path(path).name: result for path, result in results.items()}
+
+
+_LONG_PAGES = {f"Page {n}": f"{n}" * 12_000 for n in (1, 2, 3)}
+_ONE_PAGE_HELD = {
+    "transcriptions": _LONG_PAGES,
+    "translations": {"Page 2": "EN two"},
+    "translation": {
+        "target_language": "en",
+        "source_language": "nl",
+        "notes": ["old", "shared"],
+        "skipped_parts": [],
+    },
+    "_usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+}
+
+
+def test_a_retry_sends_only_the_pending_parts_and_merges_the_answer(
+    photokin: _Cli, exiftool: Mock
+) -> None:
+    record = _stored("/x/doc-page2.jpg", **_ONE_PAGE_HELD)
+    comment = "Note\n\n[AI Analysis]:\n\n[Translation (en)]\nEN two"
+    record["patch"] = {_COMMENT: {"op": "set", "value": comment}}
+    source = _write_lines(photokin.folder / "run.ndjson", record)
+
+    def _reply(call: _Call) -> dict[str, Any]:
+        (label,) = _payload(call)["parts"]
+        if label == "Page 3":
+            return {"source_language": "fr", "skipped_parts": [label], "notes": ["new"]}
+        return {
+            "source_language": "fr",
+            "translations": {label: "EN one"},
+            "notes": ["shared", "newer"],
+        }
+
+    photokin.reply = _replies(_record_reply(), _reply)
+    calls = photokin.translate(source)
+
+    assert [list(_payload(call)["parts"]) for call in calls] == [["Page 1"], ["Page 3"]]
+    line = json.loads(photokin.stdout)
+    assert list(line["result"]["translations"].items()) == [
+        ("Page 1", "EN one"),
+        ("Page 2", "EN two"),
+    ]
+    assert line["result"]["translation"] == {
+        "target_language": "en",
+        "source_language": "nl",
+        "notes": ["old", "shared", "newer", "new"],
+        "skipped_parts": ["Page 3"],
+    }
+    assert line["result"]["_usage"]["prompt_tokens"] == 120
+    assert line["usage"]["prompt_tokens"] == 120
+    assert line["patch"][_COMMENT]["value"].startswith("Note")
+
+
+def test_a_retry_that_fails_in_part_loses_nothing_the_record_held(
+    photokin: _Cli, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = _write_lines(photokin.folder / "run.ndjson", _stored("/x/a.jpg", **_ONE_PAGE_HELD))
+    photokin.reply = _replies(_record_reply(), _failing_for_part("Page 1"))
+
+    calls = photokin.translate(source)
+
+    assert len(calls) == 2
+    assert list(json.loads(photokin.stdout)["result"]["translations"]) == ["Page 2", "Page 3"]
+    assert "Translated 0 group(s); 1 only partly; 0 failed." in caplog.text
+
+
+def test_a_retry_that_fails_whole_leaves_the_record_unchanged(photokin: _Cli) -> None:
+    source = _write_lines(photokin.folder / "run.ndjson", _stored("/x/a.jpg", **_ONE_PAGE_HELD))
+    photokin.reply = _replies(_record_reply(), lambda _call: "")
+
+    photokin.translate(source, code=2)
+
+    assert photokin.stdout == source.read_text(encoding="utf-8")
+
+
+def test_a_retry_starts_from_the_record_that_holds_most(photokin: _Cli) -> None:
+    listed = {"all_variant_files": {"all": ["/x/a.jpg", "/x/b.jpg"]}}
+    source = _write_lines(
+        photokin.folder / "run.ndjson",
+        _stored("/x/a.jpg", transcriptions=_LONG_PAGES, **listed),
+        _stored("/x/b.jpg", **_ONE_PAGE_HELD, **listed),
+    )
+
+    calls = photokin.translate(source)
+
+    assert [list(_payload(call)["parts"]) for call in calls] == [["Page 1"], ["Page 3"]]
+    results = [json.loads(line)["result"] for line in photokin.stdout.splitlines()]
+    assert [list(r["translations"]) for r in results] == [list(_LONG_PAGES)] * 2
+    assert results[0]["translations"]["Page 2"] == "EN two"
+
+
+def test_another_language_sends_every_part_again(photokin: _Cli) -> None:
+    held = {**_ONE_PAGE_HELD, "translation": {"target_language": "fr", "notes": ["old"]}}
+    source = _write_lines(photokin.folder / "run.ndjson", _stored("/x/a.jpg", **held))
+
+    calls = photokin.translate(source)
+
+    assert len(calls) == 3
+    result = json.loads(photokin.stdout)["result"]
+    assert result["translations"] == {k: f"EN {text}" for k, text in _LONG_PAGES.items()}
+    assert result["translation"]["notes"] == []
+
+
+# --- A part the model returned nothing for ----------------------------------
+
+
+@pytest.mark.parametrize("empty", [{}, {"Back": ""}, {"Back": None}])
+def test_a_part_a_usable_reply_omits_is_settled(
+    photokin: _Cli, caplog: pytest.LogCaptureFixture, empty: dict[str, Any]
+) -> None:
+    stored = _stored("/x/a.jpg", transcriptions={"Front": "voor", "Back": "[illegible]"})
+    source = _write_lines(photokin.folder / "run.ndjson", stored)
+    photokin.reply = _replies(
+        _record_reply(), lambda _call: {"translations": {"Front": "front", **empty}}
+    )
+
+    photokin.translate(source, "--output-file", "en.ndjson")
+
+    (line,) = _records(photokin.folder / "en.ndjson").values()
+    assert line["result"]["translations"] == {"Front": "front"}
+    assert line["result"]["translation"]["unanswered_parts"] == ["Back"]
+    assert (
+        "Group a.jpg: the model returned nothing for Back; it will not be retried automatically."
+        in caplog.text
+    )
+    assert "Translated 1 group(s); 0 only partly; 0 failed." in caplog.text
+    assert photokin.translate(photokin.folder / "en.ndjson") == []
+
+
+def test_a_photo_whose_only_part_is_omitted_is_settled(photokin: _Cli) -> None:
+    source = _write_lines(
+        photokin.folder / "run.ndjson", _stored("/x/a.jpg", transcriptions={"Front": "[illegible]"})
+    )
+    photokin.reply = _replies(
+        _record_reply(), lambda _call: {"translations": {}, "skipped_parts": []}
+    )
+
+    photokin.translate(source, "--output-file", "en.ndjson", "-s")
+
+    (line,) = _records(photokin.folder / "en.ndjson").values()
+    assert "translations" not in line["result"]
+    assert line["result"]["translation"]["unanswered_parts"] == ["Front"]
+    assert photokin.translate(photokin.folder / "en.ndjson") == []
+
+
+def test_a_part_whose_answer_was_dropped_stays_pending() -> None:
+    record: dict[str, Any] = {"transcriptions": {"Front": "a", "Back": "b"}}
+
+    _translate(record, lambda _call: {"translations": {"Front": "A", "back side": "B"}})
+
+    assert "unanswered_parts" not in record["translation"]
+    assert core._unanswered_parts(record["transcriptions"], record) == ["Back"]
+
+
+def test_a_failed_call_beside_an_omitted_part_keeps_the_two_apart() -> None:
+    record: dict[str, Any] = {
+        "transcriptions": {"Page 1": _TOO_LONG, "Page 2": "a", "Page 3": "[stamp]"}
+    }
+
+    def _reply(call: _Call) -> Any:
+        return "" if "Page 1" in _payload(call)["parts"] else {"translations": {"Page 2": "A"}}
+
+    _translate(record, _reply)
+
+    assert record["translation"]["unanswered_parts"] == ["Page 3"]
+    assert core._unanswered_parts(record["transcriptions"], record) == ["Page 1"]
+
+
+# --- A local file error is not a failed call --------------------------------
+
+
+def _dumping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the stubbed calls write their request dump, as every adapter does."""
+    answer = core.call_model
+
+    def _call_model(*args: Any, dump_request: Any = None, **kwargs: Any) -> Any:
+        if dump_request:
+            dump_request({})
+        return answer(*args, **kwargs)
+
+    monkeypatch.setattr(core, "call_model", _call_model)
+
+
+def test_only_connection_errors_count_as_a_failed_call() -> None:
+    failed = errors.failed_call_types()
+
+    assert issubclass(TimeoutError, failed)
+    assert issubclass(ConnectionResetError, failed)
+    assert not issubclass(PermissionError, failed)
+    assert not issubclass(OSError, failed)
+
+
+def test_a_dump_folder_that_cannot_be_made_is_not_a_failed_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "file").touch()
+    config = _config()
+    config.debug_dump_llm_request = True
+    config.debug_dump_dir = str(tmp_path / "file" / "debug")
+
+    with _provider_stubbed(_replies(_record_reply())):
+        _dumping(monkeypatch)
+        with pytest.raises(NotADirectoryError):
+            core.translate_record({"caption": "a"}, _FakeSession.build(config))
+
+
+def test_a_dump_writer_that_cannot_be_built_is_not_a_failed_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(core, "_build_llm_dump_writer", Mock(side_effect=TimeoutError("share")))
+
+    with pytest.raises(TimeoutError):
+        _translate({"caption": "a"})
+
+
+# --- A connection that stays down, or an error fatal to the run -------------
+
+
+def _many(out: str, folder: Path, names: str) -> Path:
+    """A results file of either format holding one single-file group per letter."""
+    lines = [_stored(f"/x/{name}.jpg", transcriptions={"Front": name}) for name in names]
+    if out.endswith(".ndjson"):
+        return _write_lines(folder / f"run-{out}", *lines)
+    document = {"results": {line["path"]: line["result"] for line in lines}, "files": {}}
+    (folder / f"run-{out}").write_text(json.dumps(document), encoding="utf-8")
+    return folder / f"run-{out}"
+
+
+def _raising_for(names: str, error: Exception) -> Callable[[_Call], Any]:
+    def _reply(call: _Call) -> Any:
+        if _payload(call)["parts"]["Front"] in names:
+            raise error
+        return _translate_all(call)
+
+    return _reply
+
+
+def _wrapped_timeout() -> ProviderApiError:
+    """A connection failure as the Gemini adapter reports it."""
+    error = ProviderApiError("api_error", "timed out")
+    error.__cause__ = TimeoutError("timed out")
+    return error
+
+
+@pytest.mark.parametrize("out", ["en.ndjson", "en.json"])
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), _wrapped_timeout()])
+def test_three_lost_connections_in_a_row_stop_the_run(
+    photokin: _Cli, caplog: pytest.LogCaptureFixture, out: str, error: Exception
+) -> None:
+    source = _many(out, photokin.folder, "abcdefg")
+    photokin.reply = _replies(_record_reply(), _raising_for("bcdefg", error))
+
+    calls = photokin.translate(source, "--output-file", out, code=2)
+
+    assert len(calls) == 4
+    results = _translated_output(photokin.folder, out)
+    assert ["translations" in result for result in results.values()] == [True] + [False] * 6
+    message = (
+        "The connection looks down: 3 groups in a row could not reach the provider. "
+        "3 group(s) were not attempted."
+    )
+    assert caplog.text.count(message) == 1
+    if out == "en.ndjson":
+        last = _lines(photokin.folder / out)[-1]
+        assert last["run"] == "fatal"
+        assert last["error"]["type"] == "connection_lost"
+        assert last["groups_translated"] == 1
+        assert last["groups_failed"] == 3
+        assert last["groups_not_attempted"] == 3
+
+
+def test_a_stopped_run_still_writes_the_sidecars_of_what_it_translated(photokin: _Cli) -> None:
+    names = ("a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg")
+    source = photokin.analyze(*names)
+    replies = iter([_translate_all])
+    photokin.reply = _replies(
+        _record_reply(), lambda call: next(replies, _raising(TimeoutError()))(call)
+    )
+
+    photokin.translate(source, "-s", "--output-file", "en.ndjson", code=2)
+
+    assert [path.name for path in (photokin.folder / "scans").glob("*.md")] == ["a.md"]
+
+
+@pytest.mark.parametrize(
+    "between", [_translate_all, _raising(ProviderApiError("rate_limit", "slow down"))]
+)
+def test_any_answer_resets_the_count_of_lost_connections(
+    photokin: _Cli, between: Callable[[_Call], Any]
+) -> None:
+    source = _many("en.ndjson", photokin.folder, "abcdef")
+    lost = _raising(TimeoutError("timed out"))
+    replies = iter([lost, lost, between, lost, lost, _translate_all])
+    photokin.reply = _replies(_record_reply(), lambda call: next(replies)(call))
+
+    calls = photokin.translate(source, "--output-file", "en.ndjson")
+
+    assert len(calls) == 6
+    last = _lines(photokin.folder / "en.ndjson")[-1]
+    assert (last["run"], last["groups_not_attempted"]) == ("complete", 0)
+
+
+@pytest.mark.parametrize("out", ["en.ndjson", "en.json"])
+@pytest.mark.parametrize(
+    "error", [ProviderApiError("api_status", "bad key", status_code=401), PermissionError("debug")]
+)
+def test_an_error_fatal_to_the_run_keeps_what_was_translated(
+    photokin: _Cli, out: str, error: Exception
+) -> None:
+    source = _many(out, photokin.folder, "abcd")
+    photokin.reply = _replies(_record_reply(), _raising_for("bcd", error))
+
+    calls = photokin.translate(source, "--output-file", out, code=2)
+
+    assert len(calls) == 2
+    results = _translated_output(photokin.folder, out)
+    assert ["translations" in result for result in results.values()] == [True, False, False, False]
+
+
+def test_a_fatal_error_on_the_first_call_leaves_an_earlier_output_alone(photokin: _Cli) -> None:
+    source = _many("en.json", photokin.folder, "ab")
+    output = photokin.folder / "en.json"
+    output.write_text("{}", encoding="utf-8")
+    photokin.reply = _replies(
+        _record_reply(), _raising(ProviderApiError("model_not_found", "gone"))
+    )
+
+    photokin.translate(source, "--output-file", output, code=2)
+
+    assert output.read_text(encoding="utf-8") == "{}"
 
 
 # --- One path listed twice --------------------------------------------------

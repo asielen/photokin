@@ -115,12 +115,18 @@ Two optional keys, mirroring `transcriptions`:
   "target_language": "en",
   "source_language": "nl",
   "notes": ["'voogden': sworn guardians appointed by the orphan chamber"],
-  "skipped_parts": ["Back"]
+  "skipped_parts": ["Back"],
+  "unanswered_parts": ["Note"]
 }
 ```
 
 `skipped_parts` is optional and lists the parts that were not translated, such
-as one already in the target language; it is left out when empty.
+as one already in the target language. `unanswered_parts` is optional and lists
+the parts a usable reply returned nothing for, such as one that is only
+`[illegible]`. Each is left out when empty. A part in neither list and not in
+`translations` was in a call that failed, and is still pending. A reply that
+held entries under wrong labels or of the wrong type settles nothing it left
+out, since a dropped entry may have been the answer.
 
 `caption`, `transcriptions` and `ai_caption` are not touched. Keys in
 `translations` are validated against the group's part labels the same way
@@ -181,8 +187,14 @@ flattened caption.
   `all_variant_files.all`, which every record carries, together with the text
   itself. One call is made per group and its answer copied to each file.
 - **Kept without a call.** Records with no text, error records, and records
-  already in the target language. A failed call leaves its group unchanged.
-  An error every call would repeat (bad key, unknown model) stops the run.
+  with every part settled in the target language. A failed call leaves its
+  group unchanged.
+- **Retries.** A partly translated group sends only its pending parts, and the
+  answer is merged over what it holds. Another target language replaces it all.
+- **Stopping early.** An error every call would repeat (bad key, unknown model)
+  stops the run, and so do three groups in a row that could not reach the
+  provider. The output still holds every record, with the translations made
+  so far.
 - **Which part is a file's own.** The grouping entries are rebuilt from the
   versions, sides, crops and pages in `all_variant_files`, and go through the
   same slot assignment the analysis uses (`_assign_group_slots`).

@@ -12,7 +12,8 @@ All notable changes to this project are documented here, in the style of
   several for a very long document. Records
   gain `translations` (a map keyed by part label) and `translation`
   (`target_language`, `source_language`, `notes` and, when some parts were
-  not translated, `skipped_parts`). `caption` and `transcriptions` are never
+  not translated, `skipped_parts` or, for ones the model returned nothing
+  for, `unanswered_parts`). `caption` and `transcriptions` are never
   altered. `--dry-run` and `--show-config` show the setting.
 - **The translation is written beside the transcription.** A Markdown
   sidecar gets a `## Translation (<language>)` section per part, and `-w`
@@ -34,10 +35,16 @@ All notable changes to this project are documented here, in the style of
 - **A failed translation never costs the analysis.** A timeout, a lost
   connection or an unusable reply on the translation call is logged, and the
   record is emitted without a translation. A document only partly translated
-  keeps what came back, names the missing parts in a warning, and is
-  translated again when `--from-results` is run on the output; that run's
-  `complete` record counts `groups_translated`, `groups_partial` and
-  `groups_failed`.
+  keeps what came back and names the missing parts in a warning. Running
+  `--from-results` on the output sends only those parts and adds them; that
+  run's `complete` record counts `groups_translated`, `groups_partial`,
+  `groups_failed` and `groups_not_attempted`.
+- **`--from-results` stops when the connection is down.** After three groups
+  in a row that could not reach the provider, no further call is made: the
+  other records are passed on untranslated, the output is written, and the
+  run exits 2 with a `run: fatal` record of type `connection_lost`. An error
+  every call would repeat, such as a rejected key, also keeps the
+  translations already made.
 - **A long translation stays out of the image file.** One over 12,000
   characters is left out of `EXIF:UserComment`, with a warning, so the
   comment cannot push a JPEG's EXIF block past 64 KB. It stays in the

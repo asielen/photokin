@@ -81,7 +81,12 @@ from copy import deepcopy
 
 from . import chunking, doc_sidecar, utils
 from .api import call_model, extract_output_text, get_response_model
-from .errors import ProviderApiError, SELF_EXPLANATORY_ERROR_TYPES, failed_call_types
+from .errors import (
+    SELF_EXPLANATORY_ERROR_TYPES,
+    ProviderApiError,
+    failed_call_types,
+    is_connection_failure,
+)
 from .merge import merge_record_with_original as merge_metadata
 from .canonical import (
     AI_ANALYSIS_MARKER_RE,
@@ -1093,7 +1098,7 @@ _TRANSLATION_PASS = _TextPass(
 
 def _run_text_pass(
     text_pass: _TextPass, session: _ModelSession, payload_text: str
-) -> tuple[dict[str, Any] | None, dict | None]:
+) -> tuple[dict[str, Any] | None, dict | None, bool]:
     """Make one text-only call over an analyzed group, parsed tolerantly.
 
     No images are re-sent: the transcriptions are the evidence. A failure here
@@ -1112,11 +1117,14 @@ def _run_text_pass(
         payload_text: The pass's input, as JSON.
 
     Returns:
-        ``(parsed_reply, usage)``. The reply is ``None`` when the call failed
-        or its reply was empty, not usable JSON or not an object; the usage is
-        whatever a completed call reported either way, since it was billed.
+        ``(parsed_reply, usage, connection_failed)``. The reply is ``None`` when
+        the call failed or its reply was empty, not usable JSON or not an
+        object; the usage is whatever a completed call reported either way,
+        since it was billed.
 
     Raises:
+        OSError: The request dump's folder could not be made, which fails an
+            image call the same way.
         ProviderApiError: The adapter refused to return the reply of a pass
             whose ``survives_refused_reply`` is False, or the error is fatal to
             a run of ``only_text_passes``.
@@ -1133,6 +1141,7 @@ def _run_text_pass(
     ]
     resp: object | None = None
     usage: dict | None = None
+    dump_request = _build_llm_dump_writer(config, session.source_path, name)
     try:
         resp = call_model(
             session.client,
@@ -1140,7 +1149,7 @@ def _run_text_pass(
             items,
             [],
             provider=session.provider,
-            dump_request=_build_llm_dump_writer(config, session.source_path, name),
+            dump_request=dump_request,
         )
         usage = utils.extract_usage(resp)
         raw = extract_output_text(resp, provider=session.provider)
@@ -1158,7 +1167,7 @@ def _run_text_pass(
             exc,
             fallback,
         )
-        return None, usage
+        return None, usage, is_connection_failure(exc)
     if not raw or not raw.strip():
         logger.log(
             text_pass.unusable_level,
@@ -1167,7 +1176,7 @@ def _run_text_pass(
             name,
             fallback,
         )
-        return None, usage
+        return None, usage, False
     try:
         # No retry function: re-asking for an optional pass is worse value than
         # keeping the answer the group already has.
@@ -1183,7 +1192,7 @@ def _run_text_pass(
             exc,
             fallback,
         )
-        return None, usage
+        return None, usage, False
     if not isinstance(parsed, dict):
         logger.log(
             text_pass.unusable_level,
@@ -1192,8 +1201,8 @@ def _run_text_pass(
             name,
             fallback,
         )
-        return None, usage
-    return parsed, usage
+        return None, usage, False
+    return parsed, usage, False
 
 
 #: The most transcription one translation call carries, in characters. A
@@ -1255,22 +1264,39 @@ def _clear_translation(record: dict[str, Any]) -> None:
     record.pop("translation", None)
 
 
+def _recorded_strings(record: dict[str, Any], field: str) -> list[str]:
+    """Return the strings of a list field of a record's ``translation``.
+
+    Args:
+        record: An analysis record.
+        field: The field's name.
+
+    Returns:
+        The strings, in order; empty when the record has no such list.
+    """
+    details = record.get("translation")
+    entries = details.get(field) if isinstance(details, dict) else None
+    return [e for e in entries if isinstance(e, str)] if isinstance(entries, list) else []
+
+
 def _unanswered_parts(parts: Iterable[str], record: dict[str, Any]) -> list[str]:
-    """Return the parts a record's translation says nothing about.
+    """Return the parts a record's translation has yet to settle.
 
     Args:
         parts: The labels of the record's translatable parts.
         record: An analysis record.
 
     Returns:
-        The labels neither translated nor skipped as already in the language.
+        The labels neither translated, nor skipped as already in the language,
+        nor recorded as ones the model returned nothing for. What is left was
+        only in calls that failed.
     """
-    details = record.get("translation")
-    skipped = details.get("skipped_parts") if isinstance(details, dict) else None
-    answered = set(_normalize_transcriptions(record.get("translations")) or ())
-    if isinstance(skipped, list):
-        answered.update(label for label in skipped if isinstance(label, str))
-    return [label for label in parts if label not in answered]
+    settled = {
+        *(_normalize_transcriptions(record.get("translations")) or ()),
+        *_recorded_strings(record, "skipped_parts"),
+        *_recorded_strings(record, "unanswered_parts"),
+    }
+    return [label for label in parts if label not in settled]
 
 
 def _batch_parts_by_length(parts: dict[str, str], max_chars: int) -> list[dict[str, str]]:
@@ -1345,9 +1371,14 @@ def _string_entries(raw: object, field: str, group_label: str) -> list[str]:
     return kept
 
 
+def _is_blank(value: object) -> bool:
+    """Report whether a reply's value is null or text with nothing in it."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _accepted_translations(
     reply: dict[str, Any], sent: dict[str, str], group_label: str
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], list[str], list[str]]:
     """Reduce a translation reply to the parts its call sent.
 
     Args:
@@ -1356,7 +1387,10 @@ def _accepted_translations(
         group_label: The group's name, for the warnings about anything dropped.
 
     Returns:
-        ``(translations, skipped_parts)``, both in payload order and disjoint.
+        ``(translations, skipped_parts, unanswered_parts)``, each in payload
+        order and disjoint. The last holds the parts the reply left out or
+        left blank. It is empty when the reply had neither field, or when
+        something was dropped from it, which may have been the missing answer.
     """
     raw = reply.get("translations")
     raw_labels = raw if isinstance(raw, dict) else {}
@@ -1364,21 +1398,31 @@ def _accepted_translations(
     skipped = set(_string_entries(reply.get("skipped_parts"), "skipped_parts", group_label))
     unusable = sorted(
         {
-            *(str(label) for label in raw_labels if label not in translations),
+            *(
+                str(label)
+                for label, value in raw_labels.items()
+                if label not in translations and not (label in sent and _is_blank(value))
+            ),
             *(translations.keys() - sent.keys()),
             *(skipped - sent.keys()),
         }
     )
-    if unusable or (raw is not None and not isinstance(raw, dict)):
+    malformed = bool(unusable) or (raw is not None and not isinstance(raw, dict))
+    if malformed:
         logger.warning(
             "Group %s: the translation reply held entries that are not text for a part it was "
             "sent; dropped: %s.",
             group_label,
             ", ".join(map(repr, unusable)) or "translations",
         )
+    has_an_answer = isinstance(raw, dict) or isinstance(reply.get("skipped_parts"), list)
+    answered = translations.keys() | skipped
     return (
         {label: translations[label] for label in sent if label in translations},
         [label for label in sent if label in skipped and label not in translations],
+        [label for label in sent if label not in answered]
+        if has_an_answer and not malformed
+        else [],
     )
 
 
@@ -1415,26 +1459,36 @@ def _usage_summary(usage: dict | None) -> dict[str, Any]:
     }
 
 
-def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
+def translate_record(
+    record: dict[str, Any], session: _ModelSession, *, only_pending: bool = False
+) -> bool:
     """Translate a record's transcription into ``config.translate_to``, in place.
 
     Sets ``translations`` (part label to translated text) and ``translation``
-    (languages, notes, skipped parts), and adds the calls to ``_usage``. The
-    transcription itself is never touched, and a call that fails costs the
-    record nothing but its translation. ``translations`` is absent when every
-    part was already in the target language, and both keys are absent when
-    nothing was transcribed or no call gave a usable answer.
+    (languages, notes, skipped and unanswered parts), and adds the calls to
+    ``_usage``. The transcription itself is never touched, and a call that fails
+    costs the record nothing but its translation. ``translations`` is absent
+    when no part got one, and both keys are absent when nothing was transcribed
+    or no call gave a usable answer.
 
     Args:
         record: The analysis record, with its transcription final.
         session: The shared call state; its ``config.translate_to`` must name
             a language.
+        only_pending: Whether to keep the translation the record holds, which
+            must be into the same language, and send only the parts it has yet
+            to settle.
+
+    Returns:
+        Whether calls were made and none reached the provider.
     """
     language = (session.config.translate_to or "").strip()
-    _clear_translation(record)
+    if not only_pending:
+        _clear_translation(record)
     parts = _translatable_parts(record)
-    if not parts:
-        return
+    pending = _unanswered_parts(parts, record)
+    if not pending:
+        return False
     if record.get("transcriptions") and _UNATTRIBUTED_LABEL in str(record.get("caption")):
         logger.warning(
             "Group %s: the text under %s belongs to no part and is not translated.",
@@ -1442,24 +1496,32 @@ def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
             _UNATTRIBUTED_LABEL,
         )
 
-    translations: dict[str, str] = {}
-    skipped: list[str] = []
-    notes: list[str] = []
-    source_languages: list[str] = []
+    translations = _normalize_transcriptions(record.get("translations")) or {}
+    skipped = _recorded_strings(record, "skipped_parts")
+    unanswered = _recorded_strings(record, "unanswered_parts")
+    newly_unanswered: list[str] = []
+    notes = _recorded_strings(record, "notes")
+    source_languages = [(record.get("translation") or {}).get("source_language")]
     usages: list[dict] = []
-    for batch in _batch_parts_by_length(parts, _TRANSLATION_CALL_MAX_CHARS):
-        reply, usage = _run_text_pass(
+    connection_failures: list[bool] = []
+    batches = _batch_parts_by_length(
+        {label: parts[label] for label in pending}, _TRANSLATION_CALL_MAX_CHARS
+    )
+    for batch in batches:
+        reply, usage, connection_failed = _run_text_pass(
             _TRANSLATION_PASS, session, _build_translation_payload(record, batch, language)
         )
+        connection_failures.append(connection_failed)
         if usage is not None:
             usages.append(usage)
         if reply is None:
             continue
-        batch_translations, batch_skipped = _accepted_translations(
+        batch_translations, batch_skipped, batch_unanswered = _accepted_translations(
             reply, batch, session.group_label
         )
         translations.update(batch_translations)
         skipped.extend(batch_skipped)
+        newly_unanswered.extend(batch_unanswered)
         notes.extend(_string_entries(reply.get("notes"), "notes", session.group_label))
         source = reply.get("source_language")
         if isinstance(source, str) and source.strip():
@@ -1467,22 +1529,34 @@ def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
 
     if usages:
         record["_usage"] = _usage_with_extra_calls(record.get("_usage"), usages)
+    unanswered.extend(newly_unanswered)
     if translations:
-        record["translations"] = translations
-    if translations or skipped:
+        # In the transcription's order, wherever a retry's answers belong.
+        record["translations"] = {
+            label: translations[label] for label in parts if label in translations
+        }
+    if translations or skipped or unanswered:
         record["translation"] = {
             "target_language": language,
-            "source_language": next(iter(source_languages), None),
+            "source_language": next(filter(None, source_languages), None),
             "notes": list(dict.fromkeys(notes)),
             **({"skipped_parts": skipped} if skipped else {}),
+            **({"unanswered_parts": unanswered} if unanswered else {}),
         }
-    if unanswered := _unanswered_parts(parts, record):
+    if newly_unanswered:
+        logger.warning(
+            "Group %s: the model returned nothing for %s; it will not be retried automatically.",
+            session.group_label,
+            ", ".join(newly_unanswered),
+        )
+    if still_pending := _unanswered_parts(parts, record):
         logger.warning(
             "Group %s: %sno translation came back for %s.",
             session.group_label,
             "only partly translated; " if "translation" in record else "",
-            ", ".join(unanswered),
+            ", ".join(still_pending),
         )
+    return all(connection_failures)
 
 
 def _run_final_text_passes(record: dict[str, Any], session: _ModelSession) -> None:
@@ -2530,7 +2604,7 @@ def analyze_group_parts(
                 ", ".join(repr(label) for label in part_order),
             )
 
-        consolidation, consolidation_usage = _run_text_pass(
+        consolidation, consolidation_usage, _connection_failed = _run_text_pass(
             _CONSOLIDATION_PASS,
             session,
             _build_consolidation_payload(

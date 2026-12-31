@@ -237,7 +237,8 @@ attribution that was never made.
 **Translation.** A translation pass (`--translate`) adds two optional keys to
 the record: `translations`, a map keyed by the same part labels as
 `transcriptions`, and `translation`, holding `target_language`,
-`source_language` (or null) and `notes`. When one applies to this file it
+`source_language` (or null) and `notes`, plus `skipped_parts` and
+`unanswered_parts` when they hold any label. When one applies to this file it
 follows the transcription section, which a translation never alters:
 
 ```markdown
@@ -252,7 +253,8 @@ follows the transcription section, which a translation never alters:
 
 Attribution follows the transcription's. A file with its own part
 transcription gets `translations[part_label]` and nothing else; if its part is
-not in the map (already in the target language, say), it gets no translation
+not in the map (already in the target language, or one the model returned
+nothing for), it gets no translation
 section. On the fallback path the section is written only when `translations`
 holds exactly one entry, whatever its key, under a heading with no part label.
 No file ever carries another part's translation under its own name.

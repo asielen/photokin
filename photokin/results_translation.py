@@ -36,12 +36,17 @@ from .canonical import (
     split_user_comment,
 )
 from .changeset import emit_changeset_record, make_run_id
+from .errors import ProviderApiError
 
 logger = logging.getLogger(__name__)
 
 #: Every provider, with ``claude-code`` ahead of ``anthropic`` because the
 #: latter's display name, "Claude", also starts the former's.
 _PROVIDERS = ("claude-code", "anthropic", "gemini", "openrouter", "openai")
+
+#: How many groups in a row may fail to reach the provider before the rest are
+#: not attempted. Each one may have waited out a whole timeout.
+_MAX_CONNECTION_FAILURES = 3
 
 #: What the UserComment's AI block is built from.
 _AI_BLOCK_FIELDS = ("analysis_notes", "ai_caption", "translation")
@@ -113,14 +118,15 @@ class ResultGroup:
     files: list[ResultFile]
     parts: dict[str, str]
 
+    def pending_parts(self, file: ResultFile, language: str) -> list[str]:
+        """Return the labels of the parts a file has yet to settle in ``language``."""
+        if not file.holds_translation_into(language):
+            return list(self.parts)
+        return core._unanswered_parts(self.parts, file.result)
+
     def untranslated(self, language: str) -> list[ResultFile]:
-        """Return the files with a part not yet translated into ``language``."""
-        return [
-            file
-            for file in self.files
-            if not file.holds_translation_into(language)
-            or core._unanswered_parts(self.parts, file.result)
-        ]
+        """Return the files with a part still to be translated into ``language``."""
+        return [file for file in self.files if self.pending_parts(file, language)]
 
     @property
     def name(self) -> str:
@@ -366,7 +372,7 @@ class TranslationPlan:
     Attributes:
         pending: The groups to translate, one call each.
         without_text: How many groups have no transcribed text.
-        already_translated: How many groups hold this language for every part.
+        already_translated: How many groups have every part settled in this language.
     """
 
     pending: list[ResultGroup]
@@ -448,24 +454,35 @@ def _user_comment_patch(
     return build_canonical_patch(meta, config)[0]
 
 
-def _translate_group(group: ResultGroup, session: core._ModelSession) -> str:
+def _translate_group(group: ResultGroup, session: core._ModelSession) -> tuple[str, bool]:
     """Translate one group and copy the answer to every file that lacks it.
+
+    A file partly translated into the language already keeps what it holds, and
+    only the rest is sent.
 
     Args:
         group: The group.
         session: The run's call state.
 
     Returns:
-        The count of :func:`translate_results` the group belongs to. When it
-        is ``"groups_failed"``, no record was changed.
+        The count of :func:`translate_results` the group belongs to, and whether
+        no call reached the provider. When the count is ``"groups_failed"``, no
+        record was changed.
     """
     config = session.config
-    pending = group.untranslated(config.translate_to or "")
-    answer = dict(pending[0].result)
-    core.translate_record(answer, replace(session, source_path=pending[0].path))
-    if "translation" not in answer:
+    language = config.translate_to or ""
+    pending = group.untranslated(language)
+    fullest = min(pending, key=lambda file: len(group.pending_parts(file, language)))
+    answer = dict(fullest.result)
+    connection_failed = core.translate_record(
+        answer,
+        replace(session, source_path=fullest.path),
+        only_pending=fullest.holds_translation_into(language),
+    )
+    missing = core._unanswered_parts(group.parts, answer)
+    if missing == group.pending_parts(fullest, language):
         logger.warning("Group %s: not translated; its records are unchanged.", group.name)
-        return "groups_failed"
+        return "groups_failed", connection_failed
     for file in pending:
         file.result.pop("translations", None)
         file.result.update(
@@ -486,8 +503,7 @@ def _translate_group(group: ResultGroup, session: core._ModelSession) -> str:
             user_text = split_user_comment(stored.get("value"))
             del file.line["patch"][CANONICAL_USER_COMMENT_TAG]
             file.line["patch"] |= _user_comment_patch(group, file, user_text, config)
-    missing = core._unanswered_parts(group.parts, answer)
-    return "groups_partial" if missing else "groups_translated"
+    return "groups_partial" if missing else "groups_translated", connection_failed
 
 
 def translate_results(
@@ -500,15 +516,19 @@ def translate_results(
     """Translate stored results into ``config.translate_to``, in place.
 
     One text-only call is made per group, or several for a very long one.
-    Records with no text, error records and records that already hold the
-    language for every part are left as they are, as is every record of a group
-    whose call failed. A translation into another language is replaced, and one
-    of only some parts is made again whole.
+    Records with no text, error records and records with every part settled in
+    the language are left as they are, as is every record of a group whose call
+    failed. A translation into another language is replaced, and one of only some
+    parts is completed by sending the rest.
+
+    After :data:`_MAX_CONNECTION_FAILURES` groups in a row that could not reach
+    the provider, no further call is made.
 
     Example:
         >>> stored = load_results("run.json")
         >>> translate_results(stored, Config(translate_to="en"))
-        {'groups_translated': 3, 'groups_partial': 0, 'groups_failed': 0, 'cancelled': False}
+        {'groups_translated': 3, 'groups_partial': 0, 'groups_failed': 0,
+         'groups_not_attempted': 0, 'cancelled': False, 'aborted': False}
 
     Args:
         stored: The results.
@@ -520,27 +540,55 @@ def translate_results(
 
     Returns:
         ``{"groups_translated": int, "groups_partial": int, "groups_failed": int,
-        "cancelled": bool}``. A partial group is one some of whose parts got no
-        translation; it is in neither of the other counts.
+        "groups_not_attempted": int, "cancelled": bool, "aborted": bool}``. A
+        partial group is one with parts whose call failed; each group is in one
+        count. ``aborted`` says the connection looked down and the rest of the
+        records were passed on untranslated.
 
     Raises:
         ProviderApiError: The error is one every later call would repeat, such
-            as a missing key or an unknown model.
+            as a missing key or an unknown model. When a call raised it, the
+            groups translated before it keep their translation and every line
+            has been passed to ``line_writer``.
+        OSError: A local file the calls need could not be read or written. The
+            same holds.
     """
     pending = plan_translation(stored, config.translate_to or "").pending
     session = _open_session(config) if pending else None
     counts = {"groups_translated": 0, "groups_partial": 0, "groups_failed": 0}
-    cancelled = False
+    cancelled = aborted = False
+    fatal_error: ProviderApiError | OSError | None = None
+    connection_failures = 0
+
+    def _not_attempted() -> int:
+        return len(pending) - sum(counts.values())
 
     def _attempt(group: ResultGroup) -> None:
-        nonlocal cancelled
-        cancelled = cancelled or (should_cancel is not None and should_cancel())
-        if cancelled or session is None:
+        nonlocal cancelled, aborted, fatal_error, connection_failures
+        if session is None or cancelled or aborted or fatal_error is not None:
+            return
+        if connection_failures == _MAX_CONNECTION_FAILURES:
+            aborted = True
+            logger.error(
+                "The connection looks down: %d groups in a row could not reach the provider. "
+                "%d group(s) were not attempted.",
+                connection_failures,
+                _not_attempted(),
+            )
+            return
+        if should_cancel is not None and should_cancel():
+            cancelled = True
             return
         logger.info(
             "Translating group %d of %d: %s.", sum(counts.values()) + 1, len(pending), group.name
         )
-        counts[_translate_group(group, session)] += 1
+        try:
+            outcome, connection_failed = _translate_group(group, session)
+        except (ProviderApiError, OSError) as exc:
+            fatal_error = exc
+            return
+        counts[outcome] += 1
+        connection_failures = connection_failures + 1 if connection_failed else 0
 
     if stored.document is not None:
         for group in pending:
@@ -556,7 +604,14 @@ def translate_results(
             if line_writer is not None:
                 changed = file is not None and file.changed
                 line_writer(utils.json_text(file.line) if file and changed else line)
-    return {**counts, "cancelled": cancelled}
+    if fatal_error is not None:
+        raise fatal_error
+    return {
+        **counts,
+        "groups_not_attempted": _not_attempted(),
+        "cancelled": cancelled,
+        "aborted": aborted,
+    }
 
 
 def _as_analyzed(config: utils.Config, result: dict[str, Any]) -> utils.Config:

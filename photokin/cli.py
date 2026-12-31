@@ -3191,7 +3191,8 @@ def _run_from_results(args: argparse.Namespace) -> None:
 
     Raises:
         SystemExit: With code 2 for a usage error, when every translation
-            failed, or when every requested write failed.
+            failed, when the connection was lost, or when every requested write
+            failed.
         ProviderApiError: An error every later call would repeat.
     """
     given_input = next(
@@ -3290,7 +3291,11 @@ def _run_from_results(args: argparse.Namespace) -> None:
         batch_id=args.batch_id,
     ):
         _exit_with_usage_error(*cli_messages.every_write_failed())
-    if outcome["groups_failed"] and not (outcome["groups_translated"] or outcome["groups_partial"]):
+    if (
+        outcome["groups_failed"]
+        and not outcome["aborted"]
+        and not (outcome["groups_translated"] or outcome["groups_partial"])
+    ):
         _exit_with_usage_error(*cli_messages.every_translation_failed())
     logger.info(
         "Translated %d group(s); %d only partly; %d failed.",
@@ -3299,14 +3304,15 @@ def _run_from_results(args: argparse.Namespace) -> None:
         outcome["groups_failed"],
     )
     if _active_run_envelope is not None:
+        ending: dict = {"run": "cancelled" if outcome["cancelled"] else "complete"}
+        if outcome["aborted"]:
+            message = "the connection looks down; the remaining groups were not attempted."
+            ending = {"run": "fatal", "error": {"type": "connection_lost", "message": message}}
         _active_run_envelope.append(
-            {
-                "run": "cancelled" if outcome["cancelled"] else "complete",
-                "groups_translated": outcome["groups_translated"],
-                "groups_partial": outcome["groups_partial"],
-                "groups_failed": outcome["groups_failed"],
-            }
+            ending | {name: count for name, count in outcome.items() if name.startswith("groups_")}
         )
+    if outcome["aborted"]:
+        sys.exit(2)
 
 
 def _write_translated_results(
@@ -3315,7 +3321,8 @@ def _write_translated_results(
     """Translate the results and write them where the run's output goes.
 
     NDJSON is written line by line as groups finish; an aggregate document is
-    written once, at the end.
+    written once, at the end, or when an error stops a run that has translated
+    something.
 
     Args:
         stored: The results, updated in place.
@@ -3324,6 +3331,10 @@ def _write_translated_results(
 
     Returns:
         What :func:`results_translation.translate_results` returned.
+
+    Raises:
+        ProviderApiError: An error every later call would repeat.
+        OSError: A file could not be read or written.
     """
     cancel_path = args.cancel_file
 
@@ -3341,11 +3352,20 @@ def _write_translated_results(
         # Line buffered, so a crash loses no translation already paid for.
         with open(args.output_file, "a", encoding="utf-8", buffering=1) as handle:
             return _translate(lambda line: print(line, file=handle))
-    outcome = _translate()
-    if args.output_file:
-        _write_aggregate_json(stored.document, args.output_file, pretty=cfg.pretty_json)
-    else:
-        print(utils.json_text(stored.document, indent=2 if cfg.pretty_json else None))
+
+    def _write(document: dict) -> None:
+        if args.output_file:
+            _write_aggregate_json(document, args.output_file, pretty=cfg.pretty_json)
+        else:
+            print(utils.json_text(document, indent=2 if cfg.pretty_json else None))
+
+    try:
+        outcome = _translate()
+    except (ProviderApiError, OSError):
+        if any(file.changed for file in stored.files):
+            _write(stored.document)
+        raise
+    _write(stored.document)
     return outcome
 
 

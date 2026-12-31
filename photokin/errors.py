@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 
 
@@ -40,23 +41,53 @@ class ProviderApiError(RuntimeError):
         self.retry_after = retry_after
 
 
-#: The errors a failed connection raises that some adapters pass on unwrapped,
-#: by module. ``httpx`` is there for the SDK versions that let its own errors
+#: The SDK errors a failed connection raises that some adapters pass on unwrapped,
+#: by module. ``httpx`` and ``httpx2`` are there for the SDK versions that let those errors
 #: through while a reply streams.
 _TRANSPORT_ERRORS = (
     ("anthropic", "APIConnectionError"),
     ("openai", "APIConnectionError"),
     ("httpx", "TransportError"),
+    ("httpx2", "TransportError"),
 )
+
+
+def _connection_error_types() -> tuple[type[Exception], ...]:
+    """Return the exceptions a lost connection or a timeout raises.
+
+    Every provider SDK is optional, and only one that is loaded can have raised,
+    so the classes are looked up rather than imported.
+
+    Returns:
+        The built-in timeout and connection errors, and the loaded SDKs' own.
+    """
+    loaded = (getattr(sys.modules.get(module), name, None) for module, name in _TRANSPORT_ERRORS)
+    return (TimeoutError, ConnectionError, *(cls for cls in loaded if cls is not None))
+
+
+def is_connection_failure(exc: Exception) -> bool:
+    """Report whether a failed call never got an answer from the provider.
+
+    Some adapters wrap every error, so the one a :class:`ProviderApiError` was
+    raised from counts too.
+
+    Args:
+        exc: What the call raised.
+
+    Returns:
+        Whether it was a lost connection or a timeout.
+    """
+    connection_errors = _connection_error_types()
+    return isinstance(exc, connection_errors) or isinstance(
+        exc.__cause__, (*connection_errors, subprocess.TimeoutExpired)
+    )
 
 
 def failed_call_types() -> tuple[type[Exception], ...]:
     """Return the exceptions that mean a call failed, wrapped by its adapter or not.
 
-    The unwrapped ones are a lost connection and a timeout.
-
-    Every provider SDK is optional, and only one that is loaded can have raised,
-    so the classes are looked up rather than imported.
+    The unwrapped ones are a lost connection and a timeout. No other ``OSError``
+    is one: it comes from a local file, such as a request dump.
 
     Example:
         >>> try:
@@ -66,11 +97,10 @@ def failed_call_types() -> tuple[type[Exception], ...]:
         failed
 
     Returns:
-        :class:`ProviderApiError`; ``OSError``, which covers the built-in
-        timeout and connection errors; and the loaded SDKs' own.
+        :class:`ProviderApiError`, the built-in timeout and connection errors,
+        and the loaded SDKs' own.
     """
-    loaded = (getattr(sys.modules.get(module), name, None) for module, name in _TRANSPORT_ERRORS)
-    return (ProviderApiError, OSError, *(cls for cls in loaded if cls is not None))
+    return (ProviderApiError, *_connection_error_types())
 
 
 def extract_provider_message(exc: Exception) -> str | None:

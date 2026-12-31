@@ -660,7 +660,9 @@ def test_the_library_translates_a_loaded_file_in_place(photokin: _Cli) -> None:
         "groups_translated": 1,
         "groups_partial": 0,
         "groups_failed": 0,
+        "groups_not_attempted": 0,
         "cancelled": False,
+        "aborted": False,
     }
     assert stored.document is not None
     (result,) = stored.document["results"].values()
