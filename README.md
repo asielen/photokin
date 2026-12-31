@@ -462,6 +462,32 @@ The translation lands in three places:
 
 `--translate` needs a model call, so it is refused beside `--generate-manifest` and the rename modes.
 
+### Translating an earlier run: --from-results
+
+If the photos are already transcribed, `--from-results` translates the transcriptions in that run's results file instead of analyzing the photos again. It takes the place of the input:
+
+```bash
+photokin --translate en --from-results register.ndjson --output-file register-en.ndjson
+```
+
+It reads both formats photokin writes, `.ndjson` and the aggregate `.json`, including a results document redirected from stdout. The output holds the same records with `translations` and `translation` added, in the same format, and goes to `--output-file` or stdout. The file you read is never changed, and `--output-file` may not name it.
+
+No image is sent. There is one text-only call per group, however many files share its transcription. These records are kept as they are, with no call:
+
+- Records with no transcribed text, and error records.
+- Records already translated into the same `LANG`. A translation into another language is replaced. `en` and `English` count as different, so use the same spelling each time.
+- Every record of a group whose call failed. Run the command again on the output to retry only those. If every call failed, the run exits 2.
+
+Three flags act on every record that holds the translation when the run ends, including one translated earlier:
+
+- `-s` (or `--sidecar-md`) rewrites the Markdown sidecars with the translation in them. Edits you made to a sidecar by hand are lost. An image that has moved since gets no sidecar.
+- `-w` writes the translation into `EXIF:UserComment` and touches no other tag. The file's current comment is read first, so your own note above the AI block is kept; the AI block becomes the analysis from the results file plus the translation. Files a manifest marked `write: false` are left out. An aggregate `.json` from before 0.10.0 does not record that mark, and the run warns you.
+- `--changeset true` alone records those writes without applying them. Without `--output-file`, the changeset is `<results name>_translation_changeset.ndjson`, so the earlier run's changeset stays usable for `--revert-changeset`.
+
+`--dry-run` shows how many groups would be translated and how many are skipped, and why. The provider, model and `--photo-context-*` flags work as usual. `-r`, `--back`, `--meta` and `--output-sidecars` belong to an analysis and are refused; grouping and image settings have no effect.
+
+In an `.ndjson` output, the earlier run's `run: ...` records are kept where they were, so the file can hold more than one `complete`. This run's own is the last line.
+
 ## Managing API keys
 
 Keys are plain environment variables, one per provider. Photokin reads them when it builds the provider client and nowhere else. They never end up in results, changesets, or debug dumps.
@@ -695,6 +721,7 @@ If you are processing a large number of photos related to a single event, you ca
 | `--sidecar-md {off,auto,all}` | Also write a per-part Markdown transcript sidecar next to each image. `off`: nothing (default). `all`: every emitted file except crops. `auto`: only for a group whose category is `Document` or `Postcard` |
 | `-s`                       | Shorthand for `--sidecar-md auto`; combines with the other short flags as `-rws`. A `--sidecar-md` value that contradicts it is an error rather than a guess, and like `-w` and `-v` it is refused beside `--generate-manifest`, which makes no model call |
 | `--translate LANG`         | Translate each group's transcription into `LANG`, such as `en` or `French` (default: off). One extra text-only call per group with text; the transcription is never changed. See [Translating the transcription](#translating-the-transcription---translate) |
+| `--from-results PATH`      | With `--translate`, in place of the input: translate an earlier run's results file (`.ndjson` or `.json`) without sending any photo. See [Translating an earlier run](#translating-an-earlier-run---from-results) |
 | `--max-images-per-call N`  | Cap on images sent in one model call. A group whose payload exceeds it is split into contiguous chunks (a front/back pair is never split across chunks) plus one text-only consolidation call that merges the chunks' metadata and corrects page order; a group at or under it is unaffected (default 8, `0` disables chunking) |
 | `--generate-manifest PATH` | Write the manifest folder or single-photo input would be grouped into, then exit without calling the model (not valid with manifest input) |
 | `--batch-id ID`            | Identifier added to each record on the `.ndjson` streaming path, and used to name debug-dump files. It does not appear in the aggregate `.json` or on stdout |
@@ -848,7 +875,7 @@ Whenever `--output-file` names a `.ndjson` destination, the file carries `run: .
 | `cancelled` | The run stopped early via `--cancel-file` (below) | Same fields, counting only what completed before the stop |
 | `fatal` | Any refusal or unrecoverable error, at any point after `start` | `error`: `{"type": ..., "message": ...}` |
 
-A run always ends with exactly one of `complete`, `cancelled`, or `fatal` — a caller can wait for any of the three as the definitive "done" signal, rather than inferring completion from the line count, which breaks the moment per-file emission ever changes shape (this happened once already, before the envelope existed).
+A run always ends with exactly one of `complete`, `cancelled`, or `fatal` — a caller can wait for any of the three as the definitive "done" signal, rather than inferring completion from the line count, which breaks the moment per-file emission ever changes shape (this happened once already, before the envelope existed). The one exception is a [`--from-results`](#translating-an-earlier-run---from-results) output, which also keeps the earlier run's envelope records; there, only the last one is this run's.
 
 Two destinations are deliberately exempt. `--dry-run` never opens the envelope — that flag's whole point is that nothing is touched, and the envelope is a destination like any other. `--generate-manifest` beside `--output-file` is refused outright before either can be written (see [All flags](#output)), so there is never a results file for it to open.
 

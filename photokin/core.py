@@ -59,6 +59,8 @@ Code map (public-facing entry points marked PUBLIC):
 - _manifest_part_key            the slot an entry competes for in its variant
 - resolve_part_label            PUBLIC: the payload label a grouping entry travelled under
 - _sent_part_label / _file_translation  which part's text, and translation, is a file's own
+- _GroupSlots / _assign_group_slots  which file of a group fills each part
+- _GroupSidecars                which file of a group writes each markdown sidecar
 - _slot_rank_key                the one ordering every grouping tie-break uses
 - analyze_manifest              PUBLIC: aggregate wrapper over the stream
 - process_manifest_stream       PUBLIC: streaming NDJSON batch (the plugin path)
@@ -1038,6 +1040,9 @@ class _ModelSession:
         prompt_bundle: The shared prompt items every call opens with.
         config: The run configuration.
         source_path: The group's main file, naming it in logs and dumps.
+        only_text_passes: Whether the run makes no image calls. An error fatal
+            to the run then propagates out of a text pass, since no image call
+            follows to raise it.
     """
 
     client: object
@@ -1046,6 +1051,7 @@ class _ModelSession:
     prompt_bundle: list[dict[str, str]]
     config: utils.Config
     source_path: str
+    only_text_passes: bool = False
 
     @property
     def group_label(self) -> str:
@@ -1095,7 +1101,8 @@ def _run_text_pass(
     group holds a complete, paid-for answer, and an error escaping to the batch
     loop's failure handler would throw all of it away. That includes a
     credential or model error that is fatal to the RUN: the next group's first
-    image call raises the same thing before anything has been paid for.
+    image call raises the same thing before anything has been paid for. A
+    session with ``only_text_passes`` has no such call, so there it is raised.
 
     Args:
         text_pass: Which pass to make.
@@ -1109,7 +1116,8 @@ def _run_text_pass(
 
     Raises:
         ProviderApiError: The adapter refused to return the reply of a pass
-            whose ``survives_refused_reply`` is False.
+            whose ``survives_refused_reply`` is False, or the error is fatal to
+            a run of ``only_text_passes``.
     """
     config = session.config
     name, fallback = text_pass.name, text_pass.fallback
@@ -1136,6 +1144,8 @@ def _run_text_pass(
         raw = extract_output_text(resp, provider=session.provider)
     except ProviderApiError as exc:
         if resp is not None and not text_pass.survives_refused_reply:
+            raise
+        if session.only_text_passes and _is_run_fatal(exc):
             raise
         logger.warning(
             "Group %s: the %s pass could not be made (%s: %s); %s and no work is lost.",
@@ -1341,6 +1351,21 @@ def _usage_with_extra_calls(usage: dict | None, extra: list[dict]) -> dict[str, 
     if costs[0] is not None:
         combined["total_cost_usd"] = sum(cost for cost in costs if isinstance(cost, (int, float)))
     return combined
+
+
+def _usage_summary(usage: dict | None) -> dict[str, Any]:
+    """Return the token counts and model an ``ok`` record repeats beside its result.
+
+    Args:
+        usage: The result's ``_usage``, or ``None``.
+
+    Returns:
+        The four fields, each ``None`` when unknown.
+    """
+    return {
+        key: (usage or {}).get(key)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "model")
+    }
 
 
 def translate_record(record: dict[str, Any], session: _ModelSession) -> None:
@@ -3218,7 +3243,7 @@ def _file_write_instructions(
     suppressed = bool(entry.get(utils.HYDRATION_FAILED_KEY))
     if suppressed:
         logger.warning(
-            "%s: -r could not read this file, so no writes are proposed for it.",
+            "%s: ExifTool could not read this file, so no writes are proposed for it.",
             os.path.basename(entry["path"]),
         )
     if not want_diff:
@@ -3537,21 +3562,361 @@ def _manifest_part_key(entry: dict) -> str:
     return "none"
 
 
+@dataclass(frozen=True)
+class _GroupSlots:
+    """Which file of a group fills each part, and what the payload then carries.
+
+    Attributes:
+        multipage_present: Whether the group holds explicit page parts.
+        crops: The group's crops, one entry per path, in rank order.
+        variant_order: The group's versions, in first-seen order.
+        orphan_crops: Crops standing in for an original the group does not list.
+        displaced_slots: ``"<version>:<slot key>"`` to the files that lost it.
+        variant_parts: The file holding each slot, by version and slot key.
+        slot_winners: The entries that hold a slot.
+        relabelled_versions: The versions whose untagged slot became Page 1.
+        carried_as: The one ``(version, slot key)`` address each path kept.
+    """
+
+    multipage_present: bool
+    crops: list[dict]
+    variant_order: list[str | None]
+    orphan_crops: set[str]
+    displaced_slots: dict[str, list[str]]
+    variant_parts: dict[str | None, dict[str, str]]
+    slot_winners: list[dict]
+    relabelled_versions: frozenset[str | None]
+    carried_as: dict[str, tuple[str | None, str]]
+
+    @property
+    def page_numbers(self) -> list[int]:
+        """The page numbers the payload carries, ascending."""
+        return sorted(
+            {
+                int(key.partition(":")[2])
+                for parts in self.variant_parts.values()
+                for key in parts
+                if key.startswith("page:")
+            }
+        )
+
+    @property
+    def filled_paths(self) -> set[str]:
+        """Every file that holds a slot, which is every file a call carries."""
+        return {path for parts in self.variant_parts.values() for path in parts.values()}
+
+    def part_label(self, entry: dict) -> str:
+        """The part label ``entry`` resolves to; see :func:`resolve_part_label`."""
+        return resolve_part_label(
+            entry,
+            multipage_present=self.multipage_present,
+            relabelled_versions=self.relabelled_versions,
+        )
+
+
+def _assign_group_slots(group: list[dict], stem: str, *, log: bool = True) -> _GroupSlots:
+    """Decide which file of a group stands for each part.
+
+    The result does not depend on the order of ``group`` except where a field
+    of :class:`_GroupSlots` says so.
+
+    Args:
+        group: The group's entries, from :func:`_resolve_manifest_entry`.
+        stem: The group's key, for the log lines.
+        log: Whether to report each file that yields its slot. Off for a
+            caller reconstructing a group an earlier run already reported on.
+
+    Returns:
+        The group's slot assignment.
+    """
+    multipage_present = any(it["part_kind"] == "page" for it in group)
+    # Rank order, not arrival order, so the warnings below and the
+    # recorded crop map read the same whatever order the manifest used,
+    # and one entry per resolved path so a manifest that lists the same
+    # crop twice is not described twice as standing in for the object.
+    crops_by_path: dict[str, dict] = {}
+    for it in sorted((c for c in group if c["is_crop"]), key=_slot_rank_key):
+        crops_by_path.setdefault(it["path"], it)
+    crops = list(crops_by_path.values())
+
+    variant_order: list[str | None] = []
+    slot_candidates: dict[tuple[str | None, str], list[dict]] = {}
+    for it in group:
+        ver = it["version"]
+        if ver not in variant_order:
+            variant_order.append(ver)
+        slot_candidates.setdefault((ver, _manifest_part_key(it)), []).append(it)
+
+    # A crop is a supporting view of its parent, so it yields the slot
+    # whenever the parent is listed -- matching folder mode. That has to
+    # be decided per slot rather than per group: a group holding a
+    # cropped front and an uncropped back has an uncropped file in it,
+    # yet dropping the crop would leave the group with no front at all.
+    orphan_crops: set[str] = set()
+    for address, claimants in slot_candidates.items():
+        uncropped = [c for c in claimants if not c["is_crop"]]
+        if uncropped:
+            slot_candidates[address] = uncropped
+        else:
+            orphan_crops.update(c["path"] for c in claimants)
+
+    # Every file that lost a claim on the payload, addressed by the slot
+    # it lost, whichever of the three rules below took it. This is what
+    # the record discloses under ``all_variant_files.displaced``, and the
+    # three rules fill in one map so that two collisions of the same kind
+    # cannot be accounted for differently.
+    displaced_slots: dict[str, list[str]] = {}
+
+    # One winner per (version, part) address, chosen by rank rather than
+    # by arrival, so the file sent to the model is the same one in every
+    # permutation of the manifest.
+    variant_parts: dict[str | None, dict[str, str]] = {}
+    slot_winners: list[dict] = []
+    for (ver, part_key), claimants in slot_candidates.items():
+        ranked = sorted(claimants, key=_slot_rank_key)
+        winner = ranked[0]
+        # A manifest listing one path twice repeats a file rather than
+        # contesting a slot, so address the claimants by resolved path:
+        # an exact duplicate is not a collision and must not be reported
+        # as one.
+        losers: dict[str, dict] = {}
+        for claimant in ranked[1:]:
+            if claimant["path"] != winner["path"]:
+                losers.setdefault(claimant["path"], claimant)
+        if losers:
+            # The commonest shape here is a TIFF master beside its JPEG
+            # derivative: same stem, same slot, one analysis fanned out
+            # over both. Sending one of them is the saving, so the loser
+            # is disclosed rather than sent -- and disclosed the same way
+            # the two rules below disclose theirs.
+            displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).extend(losers)
+            if log:
+                logger.warning(
+                    "Group '%s': %d file(s) claim the same %s slot; analyzing %s "
+                    "and recording the rest: %s",
+                    stem,
+                    len(losers) + 1,
+                    part_key,
+                    winner["path"],
+                    ", ".join(os.path.basename(c["path"]) for c in losers.values()),
+                )
+        variant_parts.setdefault(ver, {})[part_key] = winner["path"]
+        slot_winners.append(winner)
+
+    relabelled_versions: set[str | None] = set()
+    if multipage_present:
+        # Guardrail: only treat an untagged file as Page 1 when the overall
+        # base_id has explicit -pageN entries, so single unrelated photos
+        # don't accidentally become page docs.
+        for ver, parts in variant_parts.items():
+            if "page:1" not in parts and "none" in parts:
+                parts["page:1"] = parts.pop("none")
+                relabelled_versions.add(ver)
+
+    # Invariant: a listed file is never dropped from the payload in
+    # silence. An untagged file reaches the model through the front side
+    # of its variant -- as Page 1 in a multipage group, as the front
+    # otherwise -- and that role holds exactly one file. When something
+    # more specific already holds it, the untagged file has no part to
+    # travel in, so say so and record it rather than letting a later
+    # assignment overwrite the earlier one and lose it without a word.
+    unseated_fronts: set[str] = set()
+    for ver, parts in variant_parts.items():
+        untagged = parts.get("none")
+        if untagged is None:
+            continue
+        holder = parts.get("page:1" if multipage_present else "front")
+        if holder is None:
+            continue
+        parts.pop("none")
+        unseated_fronts.add(untagged)
+        displaced_slots.setdefault(f"{ver or ''}:none", []).append(untagged)
+        if log:
+            logger.warning(
+                "Group '%s': %s and %s both claim the front side of variant "
+                "%s; analyzing %s and recording %s without sending it.",
+                stem,
+                untagged,
+                holder,
+                ver or "(unversioned)",
+                holder,
+                os.path.basename(untagged),
+            )
+    if unseated_fronts:
+        # Only what this rule unseated, not the whole of
+        # ``displaced_slots``: a slot-collision loser never entered
+        # ``slot_winners``, and a path that lost one address may still
+        # hold another, so filtering on every displaced path would strike
+        # a file the payload does carry off the candidate list.
+        slot_winners = [w for w in slot_winners if w["path"] not in unseated_fronts]
+
+    # Invariant: one path is never sent under two labels. A manifest
+    # listing the same file twice under contradicting flags wins it two
+    # addresses, and the group payload would then upload, bill and
+    # describe it once per address. Keep its best claim -- it stays a
+    # candidate for the primary, since it is still sent -- and disclose
+    # the rest.
+    # The full ``(version, part_key)`` ADDRESS, not just the slot: a
+    # manifest can repeat one path under different explicit versions as
+    # readily as under different roles, and the caption path resolves
+    # attribution by looking the address up in ``variant_parts``. Half
+    # an address sends it to the losing entry's own version, where the
+    # slot is no longer held, so the file falls back and then overwrites
+    # the correctly attributed record for the same path.
+    carried_as: dict[str, tuple[str | None, str]] = {}
+    for ver, part_key in sorted(
+        (
+            (ver, part_key)
+            for ver, parts in variant_parts.items()
+            for part_key in parts
+        ),
+        key=lambda address: _slot_address_rank(*address),
+    ):
+        path = variant_parts[ver][part_key]
+        if path not in carried_as:
+            carried_as[path] = (ver, part_key)
+            continue
+        del variant_parts[ver][part_key]
+        displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).append(path)
+        kept_slot = carried_as[path][1]
+        if log:
+            logger.warning(
+                "Group '%s': %s claims the %s slot as well as the %s slot; "
+                "sending it once, as %s.",
+                stem,
+                path,
+                part_key,
+                kept_slot,
+                kept_slot,
+            )
+    return _GroupSlots(
+        multipage_present=multipage_present,
+        crops=crops,
+        variant_order=variant_order,
+        orphan_crops=orphan_crops,
+        displaced_slots=displaced_slots,
+        variant_parts=variant_parts,
+        slot_winners=slot_winners,
+        relabelled_versions=frozenset(relabelled_versions),
+        carried_as=carried_as,
+    )
+
+
+@dataclass(frozen=True)
+class _GroupSidecars:
+    """Where one group's markdown sidecars go (document-mode contract, section 8).
+
+    Attributes:
+        stem: The group's key.
+        slots: The group's slot assignment.
+        owners: Sidecar destination to the one file of the group that writes it.
+        group_files: Every file's basename, in rank order.
+    """
+
+    stem: str
+    slots: _GroupSlots
+    owners: dict[str, str]
+    group_files: tuple[str, ...]
+
+    @classmethod
+    def plan(cls, group: list[dict], stem: str, slots: _GroupSlots) -> "_GroupSidecars":
+        """Settle which file owns each destination.
+
+        Decided by rank rather than by the order the group happens to be
+        listed in. Two members whose names differ only by extension -- a TIFF
+        master beside its JPEG derivative, the commonest shape there is --
+        resolve to one ``<stem>.md``, and one of them has to yield. Rank is the
+        same order that already chose which of the two the model saw, so the
+        sidecar belongs to the file that was analyzed.
+
+        Args:
+            group: The group's entries.
+            stem: The group's key.
+            slots: The group's slot assignment.
+
+        Returns:
+            The group's sidecar placement.
+        """
+        ranked_group = sorted(group, key=_slot_rank_key)
+        owners: dict[str, str] = {}
+        for entry in ranked_group:
+            destination = doc_sidecar.sidecar_destination(entry)
+            if destination is not None:
+                owners.setdefault(destination, entry["path"])
+        return cls(
+            stem, slots, owners, tuple(os.path.basename(entry["path"]) for entry in ranked_group)
+        )
+
+    def write(
+        self, merged: dict[str, Any], entry: dict, cfg: utils.Config, written: dict[str, str]
+    ) -> None:
+        """Write one file's sidecar if ``cfg.sidecar_md`` asks for it.
+
+        A crop never gets one (D9): it is a supporting view of its parent and
+        its sidecar would duplicate the parent's. A file is never overwritten
+        in silence either. Within the group, rank settled the owner of each
+        destination. Across groups there is no rank to appeal to -- under
+        ``--group-by none`` each file is its own group -- so the first writer
+        of a destination in the run keeps it.
+
+        Args:
+            merged: The file's merged record.
+            entry: The file's grouping entry.
+            cfg: The run configuration.
+            written: Destination to the file that wrote it, for the whole run;
+                updated in place.
+        """
+        # ``isinstance`` before the membership test, and not for tidiness:
+        # ``category`` is model-written, and a reply of ``["Document"]`` is
+        # valid JSON that reaches here as an unhashable list, where ``in`` on a
+        # frozenset raises TypeError and would fail the whole paid-for group.
+        category = merged.get("category")
+        wanted = cfg.sidecar_md == utils.SIDECAR_MD_ALL or (
+            cfg.sidecar_md == utils.SIDECAR_MD_AUTO
+            and isinstance(category, str)
+            and category in utils.SIDECAR_AUTO_CATEGORIES
+        )
+        destination = doc_sidecar.sidecar_destination(entry)
+        if destination is None or entry["is_crop"] or not wanted:
+            return
+        path = entry["path"]
+        owner = self.owners.get(destination, path)
+        contender = written.get(destination)
+        if owner != path or contender is not None:
+            logger.warning(
+                "Group '%s': %s and %s share one sidecar destination (%s); "
+                "writing %s's and skipping %s's.",
+                self.stem,
+                os.path.basename(contender or owner),
+                os.path.basename(path),
+                os.path.basename(destination),
+                os.path.basename(contender or owner),
+                os.path.basename(path),
+            )
+            return
+        written[destination] = path
+        context = doc_sidecar.SidecarContext(
+            group_id=self.stem,
+            part_label=self.slots.part_label(entry),
+            group_files=self.group_files,
+            page_count=(
+                len(self.slots.page_numbers) if self.slots.multipage_present else None
+            ),
+            page_number=entry["page_num"] if entry["part_kind"] == "page" else None,
+        )
+        if doc_sidecar.write_markdown_sidecar(merged, entry, context, cfg):
+            logger.info("Markdown sidecar written for %s.", os.path.basename(path))
+
+
 def _sent_part_label(
-    entry: dict,
-    variant_parts: dict[str | None, dict[str, str]],
-    carried_as: dict[str, tuple[str | None, str]],
-    analyzed_paths: set[str],
-    relabelled_versions: frozenset[str | None],
+    entry: dict, slots: _GroupSlots, analyzed_paths: set[str]
 ) -> str | None:
     """Return the label an entry's slot was sent to the model under.
 
     Args:
         entry: A manifest grouping entry.
-        variant_parts: The file holding each slot, by version and slot key.
-        carried_as: The one ``(version, slot key)`` address each path kept.
+        slots: The group's slot assignment.
         analyzed_paths: The files the payload carried.
-        relabelled_versions: The versions whose untagged slot became Page 1.
 
     Returns:
         The part label, or ``None`` when no file in the slot was sent.
@@ -3573,7 +3938,7 @@ def _sent_part_label(
     #   unseated, so the lookup below finds no winner and it
     #   falls back, which is the whole point of the check.
     slot_key = _manifest_part_key(entry)
-    if slot_key == "none" and entry["version"] in relabelled_versions:
+    if slot_key == "none" and entry["version"] in slots.relabelled_versions:
         slot_key = "page:1"
     # ``carried_as`` first, because a manifest may list one path
     # twice under contradicting roles -- once as its filename's
@@ -3584,7 +3949,7 @@ def _sent_part_label(
     # correctly attributed record for that same path, because
     # both entries emit under one key. The path travelled under
     # exactly one label, so that is the one to attribute it by.
-    slot_version, slot_key = carried_as.get(
+    slot_version, slot_key = slots.carried_as.get(
         entry["path"], (entry["version"], slot_key)
     )
     # The label comes from the RETAINED address too, not from
@@ -3593,7 +3958,7 @@ def _sent_part_label(
     # belonging to the address that was discarded. So would
     # keeping the entry's own version, which is a second way for
     # one manifest to name the same path twice.
-    slot_winner = variant_parts.get(slot_version, {}).get(slot_key)
+    slot_winner = slots.variant_parts.get(slot_version, {}).get(slot_key)
     return part_label_for_slot(slot_key) if slot_winner in analyzed_paths else None
 
 
@@ -3823,8 +4188,12 @@ def process_manifest_stream(
             listening, which is the default.
 
     Returns:
-        ``{"results": {path: record}, "errors": {path: payload}, "groups_failed":
-        int, "files_unsent": int, "items_recorded": int, "cancelled": bool}``.
+        ``{"results": {path: record}, "errors": {path: payload}, "files": {path:
+        placement}, "groups_failed": int, "files_unsent": int,
+        "items_recorded": int, "cancelled": bool}``. ``files`` holds, for each
+        entry of ``results``, its ``group`` and what the manifest said about the
+        file itself: ``id``, ``source_path``, ``sidecar_path`` and
+        ``write: false``, each only when set.
         ``items_recorded`` counts the ``ok`` records, one per manifest item, so
         it exceeds ``len(results)`` when items share a path (Lightroom virtual
         copies of one file). ``results``/``errors``
@@ -3899,6 +4268,7 @@ def process_manifest_stream(
 
     results: dict[str, dict] = {}
     errors: dict[str, dict] = {}
+    files: dict[str, dict] = {}
     run_id = changeset_run_id or (make_run_id() if changeset_writer else None)
 
     items_recorded = 0
@@ -3943,6 +4313,7 @@ def process_manifest_stream(
             return {
                 "results": results,
                 "errors": errors,
+                "files": files,
                 "groups_failed": failed_groups,
                 "files_unsent": len(unsent_paths),
                 "items_recorded": items_recorded,
@@ -3978,163 +4349,13 @@ def process_manifest_stream(
         # the consumer may have acted on.
         emitted_ok: set[str] = set()
         try:
-            multipage_present = any(it["part_kind"] == "page" for it in group)
-            # Rank order, not arrival order, so the warnings below and the
-            # recorded crop map read the same whatever order the manifest used,
-            # and one entry per resolved path so a manifest that lists the same
-            # crop twice is not described twice as standing in for the object.
-            crops_by_path: dict[str, dict] = {}
-            for it in sorted((c for c in group if c["is_crop"]), key=_slot_rank_key):
-                crops_by_path.setdefault(it["path"], it)
-            crops = list(crops_by_path.values())
-
-            variant_order: list[str | None] = []
-            slot_candidates: dict[tuple[str | None, str], list[dict]] = {}
-            for it in group:
-                ver = it["version"]
-                if ver not in variant_order:
-                    variant_order.append(ver)
-                slot_candidates.setdefault((ver, _manifest_part_key(it)), []).append(it)
-
-            # A crop is a supporting view of its parent, so it yields the slot
-            # whenever the parent is listed -- matching folder mode. That has to
-            # be decided per slot rather than per group: a group holding a
-            # cropped front and an uncropped back has an uncropped file in it,
-            # yet dropping the crop would leave the group with no front at all.
-            orphan_crops: set[str] = set()
-            for address, claimants in slot_candidates.items():
-                uncropped = [c for c in claimants if not c["is_crop"]]
-                if uncropped:
-                    slot_candidates[address] = uncropped
-                else:
-                    orphan_crops.update(c["path"] for c in claimants)
-
-            # Every file that lost a claim on the payload, addressed by the slot
-            # it lost, whichever of the three rules below took it. This is what
-            # the record discloses under ``all_variant_files.displaced``, and the
-            # three rules fill in one map so that two collisions of the same kind
-            # cannot be accounted for differently.
-            displaced_slots: dict[str, list[str]] = {}
-
-            # One winner per (version, part) address, chosen by rank rather than
-            # by arrival, so the file sent to the model is the same one in every
-            # permutation of the manifest.
-            variant_parts: dict[str | None, dict[str, str]] = {}
-            slot_winners: list[dict] = []
-            for (ver, part_key), claimants in slot_candidates.items():
-                ranked = sorted(claimants, key=_slot_rank_key)
-                winner = ranked[0]
-                # A manifest listing one path twice repeats a file rather than
-                # contesting a slot, so address the claimants by resolved path:
-                # an exact duplicate is not a collision and must not be reported
-                # as one.
-                losers: dict[str, dict] = {}
-                for claimant in ranked[1:]:
-                    if claimant["path"] != winner["path"]:
-                        losers.setdefault(claimant["path"], claimant)
-                if losers:
-                    # The commonest shape here is a TIFF master beside its JPEG
-                    # derivative: same stem, same slot, one analysis fanned out
-                    # over both. Sending one of them is the saving, so the loser
-                    # is disclosed rather than sent -- and disclosed the same way
-                    # the two rules below disclose theirs.
-                    displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).extend(losers)
-                    logger.warning(
-                        "Group '%s': %d file(s) claim the same %s slot; analyzing %s "
-                        "and recording the rest: %s",
-                        stem,
-                        len(losers) + 1,
-                        part_key,
-                        winner["path"],
-                        ", ".join(os.path.basename(c["path"]) for c in losers.values()),
-                    )
-                variant_parts.setdefault(ver, {})[part_key] = winner["path"]
-                slot_winners.append(winner)
-
-            relabelled_versions: set[str | None] = set()
-            if multipage_present:
-                # Guardrail: only treat an untagged file as Page 1 when the overall
-                # base_id has explicit -pageN entries, so single unrelated photos
-                # don't accidentally become page docs.
-                for ver, parts in variant_parts.items():
-                    if "page:1" not in parts and "none" in parts:
-                        parts["page:1"] = parts.pop("none")
-                        relabelled_versions.add(ver)
-
-            # Invariant: a listed file is never dropped from the payload in
-            # silence. An untagged file reaches the model through the front side
-            # of its variant -- as Page 1 in a multipage group, as the front
-            # otherwise -- and that role holds exactly one file. When something
-            # more specific already holds it, the untagged file has no part to
-            # travel in, so say so and record it rather than letting a later
-            # assignment overwrite the earlier one and lose it without a word.
-            unseated_fronts: set[str] = set()
-            for ver, parts in variant_parts.items():
-                untagged = parts.get("none")
-                if untagged is None:
-                    continue
-                holder = parts.get("page:1" if multipage_present else "front")
-                if holder is None:
-                    continue
-                parts.pop("none")
-                unseated_fronts.add(untagged)
-                displaced_slots.setdefault(f"{ver or ''}:none", []).append(untagged)
-                logger.warning(
-                    "Group '%s': %s and %s both claim the front side of variant "
-                    "%s; analyzing %s and recording %s without sending it.",
-                    stem,
-                    untagged,
-                    holder,
-                    ver or "(unversioned)",
-                    holder,
-                    os.path.basename(untagged),
-                )
-            if unseated_fronts:
-                # Only what this rule unseated, not the whole of
-                # ``displaced_slots``: a slot-collision loser never entered
-                # ``slot_winners``, and a path that lost one address may still
-                # hold another, so filtering on every displaced path would strike
-                # a file the payload does carry off the candidate list.
-                slot_winners = [w for w in slot_winners if w["path"] not in unseated_fronts]
-
-            # Invariant: one path is never sent under two labels. A manifest
-            # listing the same file twice under contradicting flags wins it two
-            # addresses, and the group payload would then upload, bill and
-            # describe it once per address. Keep its best claim -- it stays a
-            # candidate for the primary, since it is still sent -- and disclose
-            # the rest.
-            # The full ``(version, part_key)`` ADDRESS, not just the slot: a
-            # manifest can repeat one path under different explicit versions as
-            # readily as under different roles, and the caption path resolves
-            # attribution by looking the address up in ``variant_parts``. Half
-            # an address sends it to the losing entry's own version, where the
-            # slot is no longer held, so the file falls back and then overwrites
-            # the correctly attributed record for the same path.
-            carried_as: dict[str, tuple[str | None, str]] = {}
-            for ver, part_key in sorted(
-                (
-                    (ver, part_key)
-                    for ver, parts in variant_parts.items()
-                    for part_key in parts
-                ),
-                key=lambda address: _slot_address_rank(*address),
-            ):
-                path = variant_parts[ver][part_key]
-                if path not in carried_as:
-                    carried_as[path] = (ver, part_key)
-                    continue
-                del variant_parts[ver][part_key]
-                displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).append(path)
-                kept_slot = carried_as[path][1]
-                logger.warning(
-                    "Group '%s': %s claims the %s slot as well as the %s slot; "
-                    "sending it once, as %s.",
-                    stem,
-                    path,
-                    part_key,
-                    kept_slot,
-                    kept_slot,
-                )
+            slots = _assign_group_slots(group, stem)
+            multipage_present = slots.multipage_present
+            crops = slots.crops
+            displaced_slots = slots.displaced_slots
+            variant_parts = slots.variant_parts
+            relabelled_versions = slots.relabelled_versions
+            page_nums_all = slots.page_numbers
 
             variant_pairs: dict[str | None, dict[str, str]] = {}
             for ver, parts in variant_parts.items():
@@ -4147,22 +4368,11 @@ def process_manifest_stream(
                 if multipage_present and parts.get("page:1"):
                     variant_pairs.setdefault(ver, {})["front"] = parts["page:1"]
 
-            order_index = {v: i for i, v in enumerate(variant_order)}
+            order_index = {v: i for i, v in enumerate(slots.variant_order)}
             variant_list_sorted = sorted(
-                variant_order,
+                slots.variant_order,
                 key=lambda v: (v is None, v or "", order_index.get(v, 0)),
             )
-            page_nums_all: list[int] = []
-            if multipage_present:
-                page_set: set[int] = set()
-                for parts in variant_parts.values():
-                    for key in parts.keys():
-                        if key.startswith("page:"):
-                            try:
-                                page_set.add(int(key.split(":", 1)[1]))
-                            except (ValueError, TypeError):
-                                continue
-                page_nums_all = sorted(page_set)
 
             def _slot_paths(key: str) -> list[str]:
                 """Every variant's file in the ``key`` slot, once each, in variant order."""
@@ -4202,7 +4412,7 @@ def process_manifest_stream(
             # of a payload it is not in.
             candidates: list[dict] = []
             seen_candidate_paths: set[str] = set()
-            for entry in sorted(slot_winners, key=_slot_rank_key):
+            for entry in sorted(slots.slot_winners, key=_slot_rank_key):
                 if entry["path"] not in seen_candidate_paths:
                     seen_candidate_paths.add(entry["path"])
                     candidates.append(entry)
@@ -4312,7 +4522,7 @@ def process_manifest_stream(
             for it in crops:
                 if (
                     group_by != utils.GROUP_BY_NONE
-                    and it["path"] in orphan_crops
+                    and it["path"] in slots.orphan_crops
                     and it["path"] in analyzed_paths
                 ):
                     # Nothing uncropped claimed this slot, so the crop is all
@@ -4552,20 +4762,6 @@ def process_manifest_stream(
             if best_date:
                 canonical["date_guess"] = best_date
 
-            # relabelled_versions-as-frozenset, hoisted out of the sidecar gate
-            # further down: resolve_part_label needs it to map a file to its
-            # part label, and the per-file caption build below calls
-            # resolve_part_label too -- on the default path, where sidecars are
-            # off. Left inside that gate it would silently stay the empty
-            # frozenset whenever sidecars are off, and the untagged file that
-            # became Page 1 would resolve to the wrong label, which is now a
-            # wrong caption on the commonest run there is. The mutable
-            # ``relabelled_versions`` it freezes is already computed
-            # unconditionally above (the crop map needs it); only the freeze was
-            # gated, so hoisting it costs an ordinary run one frozenset() call,
-            # not the sidecar-only work. Do not move this back inside the gate.
-            relabelled_versions_frozen: frozenset[str | None] = frozenset(relabelled_versions)
-
             # === Rule 2: one caption block per object, written to every file ===
             #
             # Still built for every group, including a document, where it is
@@ -4788,10 +4984,7 @@ def process_manifest_stream(
             if not isinstance(group_transcriptions, dict):
                 group_transcriptions = {}
             sent_labels = [
-                _sent_part_label(
-                    entry, variant_parts, carried_as, analyzed_paths, relabelled_versions_frozen
-                )
-                for entry in group
+                _sent_part_label(entry, slots, analyzed_paths) for entry in group
             ]
             # One (caption, scope) per entry of ``group``, positionally, so the
             # emit loop can zip it beside ``own_metadata`` rather than key it by
@@ -4992,33 +5185,11 @@ def process_manifest_stream(
                 marker for marker in map(_item_part_marker, group) if marker
             )
 
-            # Document-mode sidecar placement facts (contract section 8),
-            # computed once per group rather than once per file below: both are
-            # static across every file the loop emits, and skipped outright
-            # when the flag is off so an ordinary run pays nothing for a
-            # feature it never asked for.
-            sidecar_group_files: tuple[str, ...] = ()
-            sidecar_page_count: int | None = None
-            # Which file owns each sidecar destination, decided by rank rather
-            # than by the order the group happens to be listed in. Two members
-            # whose names differ only by extension -- a TIFF master beside its
-            # JPEG derivative, which the slot-collision rule above calls the
-            # commonest shape there is -- resolve to one ``<stem>.md``, and one
-            # of them has to yield. Rank is the same order that already chose
-            # which of the two the model saw, so the sidecar ends up belonging
-            # to the file that was actually analyzed, and a folder listed in a
-            # different order still produces the same result.
-            sidecar_owner: dict[str, str] = {}
-            if cfg.sidecar_md != utils.SIDECAR_MD_OFF:
-                ranked_group = sorted(group, key=_slot_rank_key)
-                for ranked_entry in ranked_group:
-                    ranked_destination = doc_sidecar.sidecar_destination(ranked_entry)
-                    if ranked_destination is not None:
-                        sidecar_owner.setdefault(ranked_destination, ranked_entry["path"])
-                sidecar_group_files = tuple(
-                    os.path.basename(g["path"]) for g in ranked_group
-                )
-                sidecar_page_count = len(page_nums_all) if multipage_present else None
+            sidecars = (
+                _GroupSidecars.plan(group, stem, slots)
+                if cfg.sidecar_md != utils.SIDECAR_MD_OFF
+                else None
+            )
 
             # Date markers describe one file's date. A file carrying its own
             # keeps exactly those; a file with none takes a sibling's only as
@@ -5040,18 +5211,11 @@ def process_manifest_stream(
             # file that became page 1 shares that slot with a "-page1" rescan,
             # while one displaced by an explicit page 1 keeps its own. Date
             # markers follow the print rule within a page.
-            def _page_slot(entry: dict) -> str:
-                return resolve_part_label(
-                    entry,
-                    multipage_present=multipage_present,
-                    relabelled_versions=relabelled_versions_frozen,
-                )
-
             page_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
             if multipage_present:
                 by_slot: dict[str, list[tuple[dict, dict]]] = {}
                 for entry, entry_meta in zip(group, own_metadata):
-                    by_slot.setdefault(_page_slot(entry), []).append((entry, entry_meta))
+                    by_slot.setdefault(slots.part_label(entry), []).append((entry, entry_meta))
                 for slot, members in by_slot.items():
                     slot_combined = utils.combine_group_metadata([e for e, _ in members])
                     slot_signed_off = {
@@ -5079,7 +5243,7 @@ def process_manifest_stream(
                 )
                 own_marked = any(map(utils.is_date_marker, _own_keywords(own_meta)))
                 if multipage_present:
-                    slot_signed, slot_unmarked = page_meta[_page_slot(it)]
+                    slot_signed, slot_unmarked = page_meta[slots.part_label(it)]
                     fallback = slot_unmarked if own_marked else slot_signed
                 else:
                     fallback = group_meta_unmarked if own_marked else group_meta_signed_off
@@ -5137,69 +5301,8 @@ def process_manifest_stream(
                 )
                 merged["all_variant_files"] = canonical["all_variant_files"]
 
-                # Document-mode sidecar (contract sections 7-8): the gate is
-                # exactly the contract's, and a crop is excluded either way
-                # (D9) -- it is a supporting view of its parent and its
-                # sidecar would duplicate the parent's byte for byte.
-                # ``isinstance`` before the membership test, and not for tidiness:
-                # ``category`` is model-written, and a reply of ``["Document"]``
-                # is valid JSON that reaches here as an unhashable list, where
-                # ``in`` on a frozenset raises TypeError. This gate runs after
-                # the analysis is paid for and inside the per-group try, so that
-                # would fail the entire group over a sidecar it could simply
-                # have declined to write.
-                merged_category = merged.get("category")
-                destination = doc_sidecar.sidecar_destination(it)
-                if destination is not None and not it["is_crop"] and (
-                    cfg.sidecar_md == utils.SIDECAR_MD_ALL
-                    or (
-                        cfg.sidecar_md == utils.SIDECAR_MD_AUTO
-                        and isinstance(merged_category, str)
-                        and merged_category in utils.SIDECAR_AUTO_CATEGORIES
-                    )
-                ):
-                    # Invariant, borrowed from the payload rules above: a file
-                    # is never overwritten in silence. The owner was settled by
-                    # rank before this loop began; anyone else pointing at the
-                    # same destination says so and writes nothing.
-                    # Two guards, because a collision has two shapes. Within a
-                    # group, rank settled the owner before this loop began.
-                    # Across groups there is no rank to appeal to -- under
-                    # ``--group-by none`` each file is its own group -- so the
-                    # first writer of a destination in this run keeps it.
-                    owner = sidecar_owner.get(destination, it["path"])
-                    contender = sidecar_written.get(destination)
-                    if owner != it["path"] or contender is not None:
-                        logger.warning(
-                            "Group '%s': %s and %s share one sidecar destination (%s); "
-                            "writing %s's and skipping %s's.",
-                            stem,
-                            os.path.basename(contender or owner),
-                            os.path.basename(it["path"]),
-                            os.path.basename(destination),
-                            os.path.basename(contender or owner),
-                            os.path.basename(it["path"]),
-                        )
-                    else:
-                        sidecar_written[destination] = it["path"]
-                        sidecar_context = doc_sidecar.SidecarContext(
-                            group_id=stem,
-                            part_label=resolve_part_label(
-                                it,
-                                multipage_present=multipage_present,
-                                relabelled_versions=relabelled_versions_frozen,
-                            ),
-                            group_files=sidecar_group_files,
-                            page_count=sidecar_page_count,
-                            page_number=it["page_num"] if it["part_kind"] == "page" else None,
-                        )
-                        sidecar_path = doc_sidecar.write_markdown_sidecar(
-                            merged, it, sidecar_context, cfg
-                        )
-                        if sidecar_path:
-                            logger.info(
-                                "Markdown sidecar written for %s.", os.path.basename(it["path"])
-                            )
+                if sidecars is not None:
+                    sidecars.write(merged, it, cfg, sidecar_written)
 
                 merged["_merge"] = report
                 # The UserComment is merged against this file's own comment,
@@ -5243,23 +5346,21 @@ def process_manifest_stream(
                     )
 
                 results[it["path"]] = merged
-                usage = merged.get("_usage") or {}
                 item_payload: Dict[str, Any] = {
                     "result": merged,
                     "patch": decision.patch,
                     "patch_meta": patch_meta,
-                    "usage": {
-                        "prompt_tokens": usage.get("prompt_tokens"),
-                        "completion_tokens": usage.get("completion_tokens"),
-                        "total_tokens": usage.get("total_tokens"),
-                        "model": usage.get("model"),
-                    },
+                    "usage": _usage_summary(merged.get("_usage")),
                 }
                 if decision.suppressed:
                     # Says why the patch is empty, so an integration reading
                     # the record can tell "nothing to write" from "unreadable".
                     item_payload[utils.HYDRATION_FAILED_KEY] = True
-                item_payload.update(_item_record_fields(it))
+                placement = _item_record_fields(it)
+                if it["sidecar_path"]:
+                    placement["sidecar_path"] = it["sidecar_path"]
+                item_payload.update(placement)
+                files[it["path"]] = {"group": stem, **placement}
                 _emit(it["path"], "ok", item_payload)
                 emitted_ok.add(it["path"])
 
@@ -5319,6 +5420,7 @@ def process_manifest_stream(
     return {
         "results": results,
         "errors": errors,
+        "files": files,
         "groups_failed": failed_groups,
         "files_unsent": len(unsent_paths),
         "items_recorded": items_recorded,

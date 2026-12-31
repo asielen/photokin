@@ -21,6 +21,16 @@ All notable changes to this project are documented here, in the style of
   `Config.translate_to`. A later `-w` run without `--translate` replaces the
   whole AI block, so it removes the translation from the file. With `-r`, an
   earlier translation is left out of the comment sent to the model.
+- **`--translate LANG --from-results PATH` translates an earlier run.** It
+  reads the transcriptions out of that run's `.ndjson` or `.json` results
+  and makes one text-only call per group; no photo is sent. The same records
+  come out with the translation added, and the file read is never changed.
+  `-s` rewrites the Markdown sidecars, and `-w` updates `EXIF:UserComment`
+  and no other tag. Library callers use `photokin.results_translation`.
+- **Results say where each file belongs.** The aggregate document gains a
+  `files` map with each file's `group`, plus the `id`, `source_path`,
+  `sidecar_path` and `write: false` its manifest item set. An `.ndjson`
+  record gains `sidecar_path` when the manifest set one.
 
 ## [0.9.1]
 

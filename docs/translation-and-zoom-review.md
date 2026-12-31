@@ -164,11 +164,31 @@ several translation calls using `chunking.partition_parts`.
 
 ### Translating an earlier run
 
-Phase 2 of Part A, after the inline pass works: `--translate en` with
-`--from-results run.ndjson` reads the `transcriptions` out of a previous
-results file and makes only the translation calls, with no image calls. The
-results file is the right source because it holds the per-part map and the
-part labels; image tags hold only the flattened caption.
+Built in `photokin/results_translation.py`. `--translate en --from-results
+run.ndjson` takes the place of the input: it reads a previous results file and
+makes only the translation calls. The results file is the right source because
+it holds the per-part map and the part labels; image tags hold only the
+flattened caption.
+
+- **Input and output.** Both results formats are read, told apart by content,
+  and the output keeps the format. NDJSON is written as groups finish; lines
+  nothing changed, the earlier run's envelope included, are copied verbatim.
+- **Groups.** Records are per file, so the group is recovered from
+  `all_variant_files.all`, which every record carries, together with the text
+  itself. One call is made per group and its answer copied to each file.
+- **Kept without a call.** Records with no text, error records, and records
+  already in the target language. A failed call leaves its group unchanged.
+  An error every call would repeat (bad key, unknown model) stops the run.
+- **Which part is a file's own.** The grouping entries are rebuilt from the
+  versions, sides, crops and pages in `all_variant_files`, and go through the
+  same slot assignment the analysis uses (`_assign_group_slots`).
+- **`-s`** goes through the same sidecar code as an analysis. The group name
+  comes from the NDJSON `progress` records or the aggregate's `files` map.
+  In an older aggregate it is derived from the filenames, so a group a
+  manifest named, or one made by `--group-by pair` or `none`, can show
+  another `group:` in the frontmatter.
+- **`-w`** reads each file's current comment, then proposes
+  `EXIF:UserComment` alone through the usual changeset.
 
 ## 5. Part B: zoom review (0.11.0)
 
@@ -306,7 +326,7 @@ count against `max_images_per_call`.
 ## 8. Build order
 
 1. Part A inline pass, sidecar section, tests, docs. Release 0.10.0.
-2. Part A `--from-results`.
+2. Part A `--from-results`. Also in 0.10.0.
 3. Part B step 0 measurement on the sample pages; settle the band defaults
    and whether `max_edge` should rise for text-heavy groups.
 4. Part B flagging and cropping, with crops dumped under `-v` and no review

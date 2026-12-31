@@ -1,0 +1,641 @@
+"""
+photokin.results_translation
+============================
+
+Translate the records of an earlier run, from its results file alone.
+
+No image is opened and nothing is analyzed again: the transcriptions are in the
+results. They are stored per file while a translation is made per group, so the
+groups are recovered first, from what each record says about its siblings.
+
+Code map:
+- load_results                 PUBLIC: read either results format into groups
+- StoredResults / ResultGroup / ResultFile  the results, by line, group and file
+- plan_translation             PUBLIC: which groups need a call, and why the rest do not
+- translate_results            PUBLIC: make the calls and update the records
+- write_translated_sidecars    PUBLIC: rewrite the markdown sidecars from the records
+- propose_translation_writes   PUBLIC: record each file's new UserComment in a changeset
+- _GroupLayout                 a stored group's entries and slots, as the run saw them
+"""
+
+import json
+import logging
+import os
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+from datetime import date
+from functools import cached_property
+from typing import Any
+
+from . import core, utils
+from .canonical import (
+    CANONICAL_USER_COMMENT_TAG,
+    FILE_TRANSLATION_KEY,
+    build_canonical_patch,
+    split_user_comment,
+)
+from .changeset import emit_changeset_record, make_run_id
+
+logger = logging.getLogger(__name__)
+
+#: Every provider, with ``claude-code`` ahead of ``anthropic`` because the
+#: latter's display name, "Claude", also starts the former's.
+_PROVIDERS = ("claude-code", "anthropic", "gemini", "openrouter", "openai")
+
+#: What the UserComment's AI block is built from.
+_AI_BLOCK_FIELDS = ("analysis_notes", "ai_caption", "translation")
+
+
+@dataclass(eq=False)
+class ResultFile:
+    """One file's analysis as an earlier run stored it.
+
+    Attributes:
+        path: The image's path.
+        result: The analysis record, updated in place by a translation.
+        placement: What the run stored about the file beside its analysis:
+            ``id``, ``source_path``, ``sidecar_path`` and ``write``, where set.
+        group_name: The group's key, or ``None`` when the results do not say.
+        line: The whole NDJSON record, or ``None`` for an aggregate document.
+        changed: Whether a translation was added.
+    """
+
+    path: str
+    result: dict[str, Any]
+    placement: dict[str, Any]
+    group_name: str | None
+    line: dict[str, Any] | None = None
+    changed: bool = False
+
+    def is_translated_into(self, language: str) -> bool:
+        """Report whether the record already holds a translation into ``language``."""
+        translation = self.result.get("translation")
+        held = translation.get("target_language") if isinstance(translation, dict) else None
+        return isinstance(held, str) and held.strip().casefold() == language.casefold()
+
+    @property
+    def variant_files(self) -> dict[str, Any]:
+        """The group's files as the run described them; empty when it did not."""
+        described = self.result.get("all_variant_files")
+        return described if isinstance(described, dict) else {}
+
+
+@dataclass(frozen=True)
+class _GroupLayout:
+    """A stored group's grouping entries and slots, as the run saw them.
+
+    Attributes:
+        stem: The group's key.
+        entries: One grouping entry per file of the group.
+        slots: The group's slot assignment.
+    """
+
+    stem: str
+    entries: list[dict]
+    slots: core._GroupSlots
+
+    @cached_property
+    def by_path(self) -> dict[str, dict]:
+        """The first entry of each path."""
+        return {entry["path"]: entry for entry in reversed(self.entries)}
+
+
+@dataclass(eq=False)
+class ResultGroup:
+    """The files that share one transcription, and so one translation.
+
+    Attributes:
+        files: The group's files, in stored order.
+        parts: The transcribed text by part label; empty when there is none.
+    """
+
+    files: list[ResultFile]
+    parts: dict[str, str]
+
+    def untranslated(self, language: str) -> list[ResultFile]:
+        """Return the files that hold no translation into ``language``."""
+        return [file for file in self.files if not file.is_translated_into(language)]
+
+    @property
+    def name(self) -> str:
+        """The first file's name, as log lines refer to the group."""
+        return os.path.basename(self.files[0].path)
+
+    @cached_property
+    def layout(self) -> _GroupLayout:
+        """Rebuild the group from the versions, sides and pages the record lists.
+
+        Everything the filename grammar cannot be trusted on -- a version, a
+        back or a crop the manifest stated -- is in ``all_variant_files``. A
+        page-named file in a group without ``pages`` was an album page, which
+        is an object of its own rather than a page of one.
+        """
+        described = self.files[0].variant_files
+        variants = described.get("variants") or [{"path": file.path} for file in self.files]
+        crops = {path for paths in (described.get("crops") or {}).values() for path in paths}
+        has_pages = bool(described.get("pages")) or not described
+        placements = {file.path: file.placement for file in self.files}
+        sides = [
+            {key: variant[key] for key in ("path", "is_back", "preferred") if key in variant}
+            for variant in variants
+        ]
+        stem = self.files[0].group_name or next(
+            iter(
+                core.build_manifest_buckets(
+                    sides,
+                    page_grouping=(
+                        utils.PAGE_GROUPING_DOCUMENT if has_pages else utils.PAGE_GROUPING_ALBUM
+                    ),
+                    log_overrides=False,
+                )
+            )
+        )
+        entries: list[dict] = []
+        for variant, side in zip(variants, sides, strict=True):
+            path = variant["path"]
+            item = {**placements.get(path, {}), **side, "group": stem}
+            if described:
+                item |= {"version": variant.get("version") or "", "is_crop": path in crops}
+            entry = core._resolve_manifest_entry(item, log_overrides=False)
+            if entry is None:
+                continue
+            if entry["part_kind"] == "page" and not has_pages:
+                entry["part_kind"], entry["page_num"] = "none", None
+            entries.append(entry)
+        return _GroupLayout(stem, entries, core._assign_group_slots(entries, stem, log=False))
+
+    def file_translation(self, file: ResultFile) -> str | None:
+        """Return the translation of the text on one file's own part.
+
+        Args:
+            file: A file of this group.
+
+        Returns:
+            The translation, or ``None`` when the file's part has none.
+        """
+        slots = self.layout.slots
+        filled = slots.filled_paths
+        transcriptions = file.result.get("transcriptions")
+        return core._file_translation(
+            core._sent_part_label(self.layout.by_path[file.path], slots, filled),
+            file.result.get("translations") or {},
+            transcriptions if isinstance(transcriptions, dict) else {},
+            len(filled) == 1,
+        )
+
+
+@dataclass
+class StoredResults:
+    """An earlier run's results file.
+
+    Attributes:
+        document: The aggregate document, or ``None`` for NDJSON. It shares
+            its records with ``groups``, so a translation updates it too.
+        lines: Every NDJSON line with the file it records, or ``None`` for a
+            line that is not an analysis; empty for an aggregate document.
+        groups: The analyzed files, by group.
+        failed_files: How many files the run recorded as errors.
+        knows_placement: Whether the results say which files the manifest
+            marked ``write: false``. An aggregate from before 0.10.0 does not.
+    """
+
+    document: dict[str, Any] | None
+    lines: list[tuple[str, ResultFile | None]] = field(default_factory=list)
+    groups: list[ResultGroup] = field(default_factory=list)
+    failed_files: int = 0
+    knows_placement: bool = True
+
+    @property
+    def files(self) -> Iterator[ResultFile]:
+        """Every analyzed file, by group."""
+        return (file for group in self.groups for file in group.files)
+
+    @property
+    def extension(self) -> str:
+        """The extension of the format the results are in."""
+        return ".ndjson" if self.document is None else ".json"
+
+
+def _group_files(files: list[ResultFile]) -> list[ResultGroup]:
+    """Put the files that share one transcription back together.
+
+    The list of the group's files that every record carries identifies the
+    group. Without it, the run's name for the group does; without either, the
+    file stands alone. The text is part of the identity because two groups may
+    list the same single path, as Lightroom virtual copies of one file do.
+
+    Args:
+        files: The analyzed files, in stored order.
+
+    Returns:
+        The groups, in the order of their first file.
+    """
+    groups: dict[tuple, ResultGroup] = {}
+    for file in files:
+        parts = core._translatable_parts(file.result)
+        members = tuple(file.variant_files.get("all") or (file.group_name or file.path,))
+        groups.setdefault((members, tuple(parts.items())), ResultGroup([], parts)).files.append(
+            file
+        )
+    return list(groups.values())
+
+
+def _load_aggregate(document: dict[str, Any]) -> StoredResults:
+    """Read an aggregate results document.
+
+    Args:
+        document: The parsed document.
+
+    Returns:
+        The results, sharing the document's records.
+    """
+    placements = document.get("files")
+    known = isinstance(placements, dict)
+    files = []
+    for path, result in document["results"].items():
+        if isinstance(result, dict):
+            placement = dict((placements or {}).get(path) or {}) if known else {}
+            files.append(ResultFile(path, result, placement, placement.pop("group", None)))
+    return StoredResults(
+        document,
+        groups=_group_files(files),
+        failed_files=len(document.get("errors") or {}),
+        knows_placement=known,
+    )
+
+
+def _load_ndjson(text: str) -> StoredResults:
+    """Read an NDJSON results stream.
+
+    Args:
+        text: The file's text.
+
+    Returns:
+        The results, with every line kept.
+
+    Raises:
+        ValueError: A line is not a JSON object.
+    """
+    stored = StoredResults(None)
+    group_name: str | None = None
+    # Not ``splitlines``: a transcription may hold a separator it splits on,
+    # such as U+2028, which JSON does not escape.
+    for number, line in enumerate(text.split("\n"), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"line {number} is not valid JSON ({exc.msg})") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"line {number} is not a JSON object")  # noqa: TRY004
+        file = None
+        if "run" in record:
+            if record["run"] in ("start", "progress"):
+                group_name = record.get("group")
+        elif record.get("status") == "error":
+            stored.failed_files += 1
+        elif isinstance(record.get("path"), str) and isinstance(record.get("result"), dict):
+            placement = {
+                key: record[key]
+                for key in (*utils.ITEM_ECHO_KEYS, "sidecar_path", "write")
+                if key in record
+            }
+            file = ResultFile(record["path"], record["result"], placement, group_name, record)
+        stored.lines.append((line, file))
+    stored.groups = _group_files([file for _line, file in stored.lines if file is not None])
+    return stored
+
+
+def load_results(path: str) -> StoredResults:
+    """Read a results file photokin wrote, in either of its formats.
+
+    The format is told by the content, so output redirected to a file of any
+    name reads too, including what PowerShell writes as UTF-16.
+
+    Args:
+        path: The results file.
+
+    Returns:
+        The results, grouped.
+
+    Raises:
+        OSError: The file cannot be read.
+        ValueError: It is not a photokin results file.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    text = raw.decode(json.detect_encoding(raw))
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        document = None
+    if isinstance(document, dict) and isinstance(document.get("results"), dict):
+        stored = _load_aggregate(document)
+    else:
+        stored = _load_ndjson(text)
+    if not stored.groups and not stored.failed_files:
+        raise ValueError("it holds no photokin results")
+    return stored
+
+
+@dataclass(frozen=True)
+class TranslationPlan:
+    """What a translation of stored results will do.
+
+    Attributes:
+        pending: The groups to translate, one call each.
+        without_text: How many groups have no transcribed text.
+        already_translated: How many groups hold this language on every file.
+    """
+
+    pending: list[ResultGroup]
+    without_text: int
+    already_translated: int
+
+
+def plan_translation(stored: StoredResults, language: str) -> TranslationPlan:
+    """Decide which groups need a call.
+
+    Args:
+        stored: The results.
+        language: The target language.
+
+    Returns:
+        The plan.
+    """
+    with_text = [group for group in stored.groups if group.parts]
+    pending = [group for group in with_text if group.untranslated(language)]
+    return TranslationPlan(
+        pending, len(stored.groups) - len(with_text), len(with_text) - len(pending)
+    )
+
+
+def _open_session(config: utils.Config) -> core._ModelSession:
+    """Build the call state every group's translation shares.
+
+    Args:
+        config: The run configuration.
+
+    Returns:
+        The session, which names no group yet.
+
+    Raises:
+        ProviderApiError: The provider's key or SDK is missing.
+    """
+    utils.resolve_default_paths(config)
+    provider = utils.normalize_provider(config.provider)
+    model_name = utils.resolve_model_for_provider(config)
+    return core._ModelSession(
+        core._build_provider_client(config),
+        provider,
+        model_name,
+        utils.build_prompt_bundle(
+            model_name,
+            date.today().isoformat(),
+            provider_name=utils.provider_display_name(provider),
+            cfg=config,
+        ),
+        config,
+        source_path="",
+        only_text_passes=True,
+    )
+
+
+def _user_comment_patch(
+    group: ResultGroup, file: ResultFile, own_comment: str | None, config: utils.Config
+) -> dict[str, Any]:
+    """Build the patch that puts one file's translation in its UserComment.
+
+    Args:
+        group: The file's group.
+        file: The translated file.
+        own_comment: The comment the file holds, whose user text is kept.
+        config: The run configuration.
+
+    Returns:
+        A canonical patch of that one tag; empty when the comment would not
+        change.
+    """
+    meta = {key: file.result.get(key) for key in _AI_BLOCK_FIELDS}
+    meta["userComment"] = own_comment
+    meta[FILE_TRANSLATION_KEY] = group.file_translation(file)
+    return build_canonical_patch(meta, config)[0]
+
+
+def _translate_group(group: ResultGroup, session: core._ModelSession) -> bool:
+    """Translate one group and copy the answer to every file that lacks it.
+
+    Args:
+        group: The group.
+        session: The run's call state.
+
+    Returns:
+        Whether a translation was made. When not, no record was changed.
+    """
+    config = session.config
+    pending = group.untranslated(config.translate_to or "")
+    answer = dict(pending[0].result)
+    core.translate_record(answer, replace(session, source_path=pending[0].path))
+    if "translation" not in answer:
+        logger.warning("Group %s: not translated; its records are unchanged.", group.name)
+        return False
+    for file in pending:
+        file.result.pop("translations", None)
+        file.result.update(
+            {
+                key: answer[key]
+                for key in ("translations", "translation", "_usage")
+                if key in answer
+            }
+        )
+        file.changed = True
+        if file.line is None:
+            continue
+        file.line["usage"] = core._usage_summary(file.result.get("_usage"))
+        # The record's own copy of the write: its user text is what the run
+        # read from the file, so only the AI block is rebuilt.
+        stored = (file.line.get("patch") or {}).get(CANONICAL_USER_COMMENT_TAG)
+        if isinstance(stored, dict):
+            user_text = split_user_comment(stored.get("value"))
+            file.line["patch"] |= _user_comment_patch(group, file, user_text, config)
+    return True
+
+
+def translate_results(
+    stored: StoredResults,
+    config: utils.Config,
+    *,
+    line_writer: Callable[[str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Translate stored results into ``config.translate_to``, in place.
+
+    One text-only call is made per group, or several for a very long one.
+    Records with no text, error records and records that already hold the
+    language are left as they are, as is every record of a group whose call
+    failed. A translation into another language is replaced.
+
+    Example:
+        >>> stored = load_results("run.json")
+        >>> translate_results(stored, Config(translate_to="en"))
+        {'groups_translated': 3, 'groups_failed': 0, 'cancelled': False}
+
+    Args:
+        stored: The results.
+        config: The run configuration, naming the target language.
+        line_writer: Receives each line of an NDJSON file, in order and as
+            soon as its group is done. Lines nothing changed are verbatim.
+        should_cancel: Polled before each call. Once true, the rest of the
+            records are passed on untranslated.
+
+    Returns:
+        ``{"groups_translated": int, "groups_failed": int, "cancelled": bool}``.
+
+    Raises:
+        ProviderApiError: The error is one every later call would repeat, such
+            as a missing key or an unknown model.
+    """
+    pending = plan_translation(stored, config.translate_to or "").pending
+    session = _open_session(config) if pending else None
+    translated = failed = 0
+    cancelled = False
+
+    def _attempt(group: ResultGroup) -> None:
+        nonlocal translated, failed, cancelled
+        cancelled = cancelled or (should_cancel is not None and should_cancel())
+        if cancelled or session is None:
+            return
+        logger.info(
+            "Translating group %d of %d: %s.", translated + failed + 1, len(pending), group.name
+        )
+        if _translate_group(group, session):
+            translated += 1
+        else:
+            failed += 1
+
+    if stored.document is not None:
+        for group in pending:
+            _attempt(group)
+    else:
+        # Attempted at its first line, so every line can be written in turn.
+        waiting = {file: group for group in pending for file in group.files}
+        for line, file in stored.lines:
+            if file is not None and (due := waiting.get(file)) is not None:
+                _attempt(due)
+                for member in due.files:
+                    del waiting[member]
+            if line_writer is not None:
+                changed = file is not None and file.changed
+                line_writer(utils.json_text(file.line) if file and changed else line)
+    return {"groups_translated": translated, "groups_failed": failed, "cancelled": cancelled}
+
+
+def _as_analyzed(config: utils.Config, result: dict[str, Any]) -> utils.Config:
+    """Return ``config`` naming the provider that made the analysis.
+
+    A sidecar credits the analysis to ``config.provider``, which here is only
+    the translator. The record's own provenance keyword names the analyst.
+
+    Args:
+        config: The run configuration.
+        result: The analysis record.
+
+    Returns:
+        The configuration to render the sidecar with.
+    """
+    for keyword in reversed(result.get("keywords") or []):
+        if isinstance(keyword, str) and keyword.endswith(" Analyzed"):
+            for provider in _PROVIDERS:
+                if keyword.startswith(f"{utils.provider_display_name(provider)} "):
+                    return replace(config, provider=provider)
+    return config
+
+
+def write_translated_sidecars(stored: StoredResults, config: utils.Config) -> None:
+    """Rewrite the markdown sidecar of every file translated into the language.
+
+    ``config.sidecar_md`` decides which files get one, as it does in an
+    analysis. A file whose image is gone gets none, unless the manifest named
+    the sidecar's own path.
+
+    Args:
+        stored: The results, translated.
+        config: The run configuration.
+    """
+    written: dict[str, str] = {}
+    missing: list[str] = []
+    for group in stored.groups:
+        files = [
+            file for file in group.files if file.is_translated_into(config.translate_to or "")
+        ]
+        if not files:
+            continue
+        layout = group.layout
+        sidecars = core._GroupSidecars.plan(layout.entries, layout.stem, layout.slots)
+        for file in files:
+            entry = layout.by_path[file.path]
+            if entry["sidecar_path"] or os.path.isfile(file.path):
+                sidecars.write(file.result, entry, _as_analyzed(config, file.result), written)
+            else:
+                missing.append(os.path.basename(file.path))
+    if missing:
+        logger.warning(
+            "No sidecar was written for %d image(s) no longer where the results say: %s.",
+            len(missing),
+            ", ".join(missing),
+        )
+
+
+def propose_translation_writes(
+    stored: StoredResults,
+    config: utils.Config,
+    *,
+    hydrator: Callable[[list[dict]], None],
+    changeset_writer: Callable[[str], None],
+) -> None:
+    """Record, for every translated file, the UserComment that holds the translation.
+
+    ``EXIF:UserComment`` is the only tag proposed. Each file's comment is read
+    first, since the note above the AI block may have changed since the run; a
+    file that cannot be read gets no write. A file marked ``write: false`` is
+    left out.
+
+    Args:
+        stored: The results, translated.
+        config: The run configuration.
+        hydrator: Reads the files' metadata into manifest items, as
+            ``photokin.exiftool.make_manifest_hydrator`` returns.
+        changeset_writer: Receives each changeset line.
+    """
+    targets = [
+        (group, file, entry)
+        for group in stored.groups
+        for file in group.files
+        if file.is_translated_into(config.translate_to or "")
+        and (entry := group.layout.by_path[file.path])["write"]
+    ]
+    items: list[dict] = [{"path": file.path} for _group, file, _entry in targets]
+    hydrator(items)
+    run_id = make_run_id()
+    for (group, file, entry), item in zip(targets, items, strict=True):
+        own_comment = (item.get("metadata") or {}).get("userComment")
+        decision = core._file_write_instructions(
+            _user_comment_patch(group, file, own_comment, config),
+            {"userComment": own_comment},
+            config,
+            {**entry, utils.HYDRATION_FAILED_KEY: item.get(utils.HYDRATION_FAILED_KEY)},
+            want_diff=True,
+        )
+        emit_changeset_record(
+            changeset_writer,
+            run_id=run_id,
+            group_id=group.layout.stem,
+            group_key=group.layout.stem,
+            path=file.path,
+            sent_to_model={},
+            file_metadata=decision.before_snapshot or {},
+            proposed_changes=decision.proposed_changes or {},
+            item_fields=core._item_record_fields(entry),
+        )
