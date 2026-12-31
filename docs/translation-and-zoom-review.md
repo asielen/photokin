@@ -60,7 +60,34 @@ They set these requirements:
 | Sums such as `£ 169: 10: 10 ½ gr`, Roman-numeral ages, abbreviations (`fs`, `xbre`, `gbre`) | Translation keeps figures as written and glosses them, and does not convert |
 | Names of people, parishes and aldermen on every line | Translation keeps names exactly as transcribed |
 
-## 3. Part A: translation pass (0.10.0)
+## 3. The worked example
+
+Both passes were done by hand in an earlier agent session on these same 19
+pages: photokin transcribed them with `-s` and a context file, and the agent
+then enlarged doubtful spots, translated each page, and assembled one Markdown
+document. This plan moves the middle two steps into photokin. What that
+session showed:
+
+- **The agent enlarged dates, ages, sums and names**, about a dozen crops
+  over 19 pages, each scaled up 200 to 700 percent. Every crop but one
+  confirmed photokin's reading.
+- **The one correction was on a reading photokin had not marked as
+  doubtful.** A death date read `1779` was `1772`; it was caught because a
+  child's age did not fit, not because of a `[?]`. Uncertainty markers alone
+  are therefore not a sufficient trigger. Part B also flags the facts a
+  record turns on, and offers a whole-page level.
+- **Corrections were applied as an exact, single-occurrence replacement**
+  into photokin's text, with the rest inserted untouched and the change
+  noted. Part B applies edits the same way.
+- **The translation kept every `[x?]` marker and all names as written**, and
+  the document carried a glossary and a note on money. Part A's rules and
+  `notes` field follow that.
+- **The photos were reduced copies**, so some doubts could not be settled at
+  any zoom. The review prompt must be free to leave a marker in place.
+- **The finished document was one file for the whole set**, with people,
+  events and editor's notes. That is a third feature; see open question 4.
+
+## 4. Part A: translation pass (0.10.0)
 
 ### Behaviour
 
@@ -136,7 +163,7 @@ results file and makes only the translation calls, with no image calls. The
 results file is the right source because it holds the per-part map and the
 part labels; image tags hold only the flattened caption. See open question 2.
 
-## 4. Part B: zoom review (0.11.0)
+## 5. Part B: zoom review (0.11.0)
 
 ### Step 0: measure before building
 
@@ -173,19 +200,22 @@ first pass  ->  flagged regions  ->  crop from original  ->  review call  ->  ed
    height. Models place a vertical position far more reliably than a tight
    box, handwriting runs in lines, and a full line gives the context needed
    to read one word in it. A margin note is flagged with an optional
-   `left`/`right`. The model is told to flag where it used an uncertainty
-   marker or a bracketed guess, and where it read names or figures it is not
+   `left`/`right`. The model is told to flag, in this order: every
+   uncertainty marker or bracketed guess; then the dates, ages and sums the
+   record turns on, whether or not it doubted them; then names it is not
    sure of.
 
 2. **Trigger without a flag.** A part whose transcription contains
    uncertainty markers but came back with no regions gets its whole page
    split into overlapping bands. This keeps the feature working on models
-   that ignore the new key.
+   that ignore the new key. `--zoom-review all` does this for every page
+   with text: a full second reading in bands, at the highest cost.
 
 3. **Crop.** A new `utils.crop_region_data_url(path, band, rotation,
    jpeg_quality)` opens the original through `_open_image`, rotates, pads the
    band by a fixed margin, merges overlapping bands, and encodes without
-   downscaling. `--zoom-max-regions N` (default 6 per page) caps the count;
+   downscaling. A band cut from a small photo is scaled up (Lanczos) to a
+   fixed working width, as the hand-made crops were. `--zoom-max-regions N` (default 6 per page) caps the count;
    the widest-uncertainty bands win.
 
 4. **Review call.** One call per flagged page: the downscaled page for
@@ -219,8 +249,8 @@ corrected text.
 
 ### Cost
 
-At most one extra call per page, and only for pages with flagged regions or
-uncertainty markers. `--dry-run` reports the worst case (one per page). Crops
+At most one extra call per page; under `auto`, only for pages with flagged
+regions or uncertainty markers. `--dry-run` reports the worst case (one per page). Crops
 count against `max_images_per_call`.
 
 ### Code changes
@@ -228,7 +258,7 @@ count against `max_images_per_call`.
 | File | Change |
 | --- | --- |
 | `utils.py` | `Config.zoom_review`, `Config.zoom_max_regions`; `crop_region_data_url` |
-| `cli.py` | `--zoom-review {off,auto}`, `--zoom-max-regions N`; plan lines |
+| `cli.py` | `--zoom-review {off,auto,all}`, `--zoom-max-regions N`; plan lines |
 | `core.py` | `_normalize_review_regions`, `_run_zoom_review`, `_apply_review_edits`; hook in `_analyze_parts_once` and `analyze_photo` |
 | `prompts_photo_ai/output_format.txt`, `instructions_front_back.txt` | the optional `review_regions` / `image_rotation` keys, included only when the flag is on |
 | `prompts_photo_ai/schema/photo_analysis.schema.json` | the two optional properties |
@@ -236,7 +266,7 @@ count against `max_images_per_call`.
 | `doc_sidecar.py`, docs, READMEs, `CHANGELOG.md` | as for Part A |
 | `tests/test_zoom_review.py` | new: band padding and merging, rotation, region cap, edit applied on a unique match, edit rejected on zero or several matches, marker-triggered fallback, flag off sends the unchanged prompt |
 
-## 5. Risks
+## 6. Risks
 
 - **A review edit makes a transcription worse.** A crop without context can
   be misread with more confidence. Mitigations: the whole page rides along,
@@ -251,7 +281,7 @@ count against `max_images_per_call`.
 - **Cost surprise on large folders.** Both flags are off by default and both
   appear in the `--dry-run` plan.
 
-## 6. Open questions
+## 7. Open questions
 
 1. **Should `-w` put the translation in the image file?** Recommended: not in
    0.10.0. Later options are appending it to the AI block in `UserComment`,
@@ -260,8 +290,14 @@ count against `max_images_per_call`.
    results NDJSON. The alternative is the Markdown sidecars, which works
    without a saved results file but only for runs that used `-s`.
 3. **One target language, or several per run?** Recommended: one.
+4. **Should photokin also assemble the combined document** the worked example
+   ended with (one Markdown file for the set, each page's transcription and
+   translation together, plus a glossary)? Recommended: a separate later
+   feature, built from the results file once Parts A and B exist. The
+   editor's notes on people and events in that document were research
+   across pages and are out of scope here.
 
-## 7. Build order
+## 8. Build order
 
 1. Part A inline pass, sidecar section, tests, docs. Release 0.10.0.
 2. Part A `--from-results`.
