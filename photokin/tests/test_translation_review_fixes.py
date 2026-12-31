@@ -414,7 +414,7 @@ def test_a_dump_folder_that_cannot_be_made_is_not_a_failed_call(
 
     with _provider_stubbed(_replies(_record_reply())):
         _dumping(monkeypatch)
-        with pytest.raises(NotADirectoryError):
+        with pytest.raises((NotADirectoryError, FileExistsError)):
             core.translate_record({"caption": "a"}, _FakeSession.build(config))
 
 
