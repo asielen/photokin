@@ -29,6 +29,8 @@ Code map:
 - normal_run_command  PUBLIC: the ``-rw`` run to advise, rebuilt from the argv
 - RunPlan           PUBLIC: the plan summary printed before the first model call
 - rename_*                                                    --rename and its executor commands
+- from_results_*, results_file_*                              --from-results
+- TranslationRunPlan        PUBLIC: the --from-results plan summary
 - render_rename_preview     PUBLIC: the rename plan's default table (6.2, 5.6)
 - render_rename_run_report  PUBLIC: an apply/undo/resume/finish run's outcome
 """
@@ -498,6 +500,110 @@ def sidecar_bundle_contradiction(value: str) -> UsageMessage:
     return (
         f"`-s` means --sidecar-md auto, but `--sidecar-md {value}` was also given.",
         "drop one; --sidecar-md auto alone means the same thing as -s",
+    )
+
+
+def translate_language_is_empty() -> UsageMessage:
+    """``--translate`` was given an empty or whitespace-only language.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        "`--translate` needs a target language, but the value given is empty.",
+        "name one, such as --translate en",
+    )
+
+
+def from_results_takes_no_input(display: str) -> UsageMessage:
+    """An input was given beside --from-results, which is the input.
+
+    Args:
+        display: The input exactly as the user typed it.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        f"--from-results is the input, but `{display}` was given too.",
+        (
+            "drop the input to translate the earlier results, or drop --from-results "
+            "to analyze the photos"
+        ),
+    )
+
+
+def from_results_reads_no_photos(flag: str) -> UsageMessage:
+    """A flag that only an analysis reads was given beside --from-results.
+
+    Args:
+        flag: The flag as typed, e.g. ``-r``.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        f"`{flag}` belongs to an analysis, and --from-results makes none.",
+        f"drop {flag}; -s and -w are the outputs --from-results can write",
+    )
+
+
+def results_file_is_unusable(value: str, reason: str) -> UsageMessage:
+    """``--from-results`` names a file that is not photokin's results.
+
+    Args:
+        value: The path the flag carried.
+        reason: What is wrong with it.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        f"`{value}` can't be used: {_one_line(reason)}.",
+        "name the .ndjson or .json file an earlier run wrote with --output-file",
+    )
+
+
+def results_format_mismatch(value: str, extension: str) -> UsageMessage:
+    """``--output-file`` names another format than the results are in.
+
+    Args:
+        value: The path ``--output-file`` carried.
+        extension: The extension of the input's format.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        f"`--output-file {value}` is not {extension}, the format of the results.",
+        f"use a name ending with {extension}; --from-results keeps the format it reads",
+    )
+
+
+def exiftool_fields_lack_user_comment(value: str) -> UsageMessage:
+    """The write allow-list leaves out the only tag a translation is written to.
+
+    Args:
+        value: The allow-list, comma-separated.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        f"`{value}` leaves out EXIF:UserComment, the only tag --from-results writes.",
+        "add EXIF:UserComment to --exiftool-fields or EXIFTOOL_FIELDS, or drop -w",
+    )
+
+
+def every_translation_failed() -> UsageMessage:
+    """Every translation call failed, so the results are as they were.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        "nothing was translated -- every model call failed.",
+        "see the warnings above, then run the same command again",
     )
 
 
@@ -1040,6 +1146,27 @@ _NORMAL_RUN_NOTE = (
 )
 
 
+#: What a plan summary says under ``--dry-run``.
+_DRY_RUN_NOTE = "stopping here; no model call, and nothing written."
+
+
+def _render_plan_rows(rows: list[tuple[str, str]]) -> str:
+    """Lay a plan's rows out as one block.
+
+    Args:
+        rows: ``(label, value)`` pairs; a value may span several lines.
+
+    Returns:
+        The block, headed ``Plan for this run:``.
+    """
+    lines = []
+    for label, value in rows:
+        first, *rest = value.split("\n")
+        lines.append(f"  {label.ljust(_LABEL_WIDTH)} : {first}")
+        lines.extend(f"{_VALUE_INDENT}{line}" for line in rest)
+    return "\n".join(["Plan for this run:", *lines])
+
+
 @dataclass(frozen=True)
 class RunPlan:
     """Everything the plan summary states, resolved and ready to render.
@@ -1071,6 +1198,9 @@ class RunPlan:
             clause. Stated on every run because a sidecar is a file created
             beside the user's images, and ``write`` speaks only for what
             ExifTool puts inside them.
+        translation: The rendered ``--translate`` clause, or a ``none (...)``
+            clause. Stated on every run because it decides whether each group
+            with text costs a second call.
         provider: The provider's display name.
         model: The concrete model string the adapter will send.
         dry_run: Whether the run stops after printing this.
@@ -1096,6 +1226,7 @@ class RunPlan:
     model: str
     dry_run: bool
     sidecars: str = "none (--sidecar-md off)"
+    translation: str = "none (--translate not given)"
     suggested_command: str | None = None
     albums: tuple[str, ...] = ()
 
@@ -1117,7 +1248,7 @@ class RunPlan:
         """Return the whole summary block as one multi-line string.
 
         Returns:
-            Eight rows, plus one under ``--dry-run`` and three more lines when a
+            Nine rows, plus one under ``--dry-run`` and three more lines when a
             command is being advised, emitted as a single log record so nothing
             can be interleaved into the middle of it.
         """
@@ -1139,25 +1270,102 @@ class RunPlan:
             # markdown file for every photo, and --dry-run -- which exists to
             # answer "what is about to be touched" -- could not preview it.
             ("sidecars", self.sidecars),
+            ("translate", self.translation),
             ("provider", self.provider),
             ("model", self.model),
         ]
         if self.albums:
             rows.append(("albums", "\n".join(self.albums)))
         if self.dry_run:
-            rows.append(("--dry-run", "stopping here; no model call, and nothing written."))
+            rows.append(("--dry-run", _DRY_RUN_NOTE))
         if self.suggested_command:
             # Last, under the rows it is drawing a conclusion from: the reader has
             # just been told the run reads nothing and writes nothing, and this
             # says what to type instead. The command carries its own indent so it
             # stands out from the prose above it as the part to copy.
             rows.append(("note", f"{_NORMAL_RUN_NOTE}\n    {self.suggested_command}"))
-        lines = []
-        for label, value in rows:
-            first, *rest = value.split("\n")
-            lines.append(f"  {label.ljust(_LABEL_WIDTH)} : {first}")
-            lines.extend(f"{_VALUE_INDENT}{line}" for line in rest)
-        return "\n".join(["Plan for this run:", *lines])
+        return _render_plan_rows(rows)
+
+
+@dataclass(frozen=True)
+class TranslationRunPlan:
+    """What a ``--from-results`` run will do, resolved and ready to render.
+
+    Attributes:
+        input_location: The results file's absolute path.
+        file_count: How many analyzed files it holds.
+        group_count: How many groups they form.
+        groups_to_translate: How many groups need a model call.
+        groups_without_text: How many hold no transcribed text.
+        groups_already_translated: How many hold this language already.
+        failed_files: How many files the earlier run recorded as errors.
+        translate_to: The target language.
+        output: The rendered destination clause, or ``"stdout"``.
+        changeset: The changeset path, or a ``none (...)`` clause.
+        write: The rendered write set, or a ``none (...)`` clause.
+        sidecars: The rendered markdown-sidecar clause.
+        provider: The provider's display name.
+        model: The concrete model string the adapter will send.
+        dry_run: Whether the run stops after printing this.
+    """
+
+    input_location: str
+    file_count: int
+    group_count: int
+    groups_to_translate: int
+    groups_without_text: int
+    groups_already_translated: int
+    failed_files: int
+    translate_to: str
+    output: str
+    changeset: str
+    write: str
+    sidecars: str
+    provider: str
+    model: str
+    dry_run: bool
+
+    def as_dict(self) -> dict:
+        """Return every field by name, for the ``run: plan`` envelope record."""
+        return asdict(self)
+
+    def render(self) -> str:
+        """Return the whole summary block as one multi-line string."""
+        skipped = [
+            f"{count} {reason}"
+            for count, reason in (
+                (self.groups_without_text, "group(s) with no transcribed text"),
+                (self.groups_already_translated, f"group(s) already in {self.translate_to}"),
+                (self.failed_files, "file(s) the earlier run recorded as errors"),
+            )
+            if count
+        ]
+        rows = [
+            (
+                "input",
+                (
+                    f"{self.input_location} (earlier results, {self.file_count} file(s) "
+                    f"in {self.group_count} group(s))"
+                ),
+            ),
+            (
+                "translate",
+                (
+                    f"{self.groups_to_translate} group(s) into {self.translate_to}, one "
+                    "text-only model call each; no image is sent"
+                ),
+            ),
+            ("skipped", ", ".join(skipped) or "none"),
+            ("output", self.output),
+            ("changeset", self.changeset),
+            ("write", self.write),
+            ("sidecars", self.sidecars),
+            ("provider", self.provider),
+            ("model", self.model),
+        ]
+        if self.dry_run:
+            rows.append(("--dry-run", _DRY_RUN_NOTE))
+        return _render_plan_rows(rows)
 
 
 # === --rename ===
@@ -1202,18 +1410,19 @@ def rename_mode_conflict(first: str, second: str) -> UsageMessage:
     )
 
 
-def rename_with_sidecar(mode: str, flag: str) -> UsageMessage:
-    """A transcript sidecar flag was given beside a rename mode, which makes no model call.
+def rename_with_analysis_flag(mode: str, flag: str, verb: str = "write") -> UsageMessage:
+    """A flag only an analysis can honor was given beside a rename mode.
 
     Args:
         mode: The rename-mode flag driving the run, such as ``--rename``.
-        flag: The sidecar flag as it was spelled, ``-s`` or ``--sidecar-md <value>``.
+        flag: The flag as it was spelled, such as ``-s`` or ``--translate en``.
+        verb: What that flag would have done -- ``"write"`` or ``"translate"``.
 
     Returns:
         The problem line and the remedy line, in that order.
     """
     return (
-        f"`{mode}` makes no model call, so `{flag}` has nothing to write.",
+        f"`{mode}` makes no model call, so `{flag}` has nothing to {verb}.",
         f"drop it; run {mode} and the analysis as two separate commands",
     )
 

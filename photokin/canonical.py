@@ -22,6 +22,7 @@ Code map:
 - _date_created_value                    the date at the precision the model claimed
 - split_user_comment                     PUBLIC: a comment's user text, AI block dropped
 - merge_user_comment                     PUBLIC: user text + this run's AI block
+- _translation_section                   the AI block's translation section, or None
 - _user_comment_value                    the UserComment to propose, or None
 - canonical_values_from_patch            PUBLIC: extract set-values from a patch
 - canonical_values_from_metadata         PUBLIC: metadata -> flat {tag: value}
@@ -147,6 +148,18 @@ CANONICAL_IPTC_TIME_TAG = "IPTC:TimeCreated"
 AI_ANALYSIS_MARKER_RE = re.compile(r"^\s*\[AI Analysis\b[^\]]*\]\s*:?", re.IGNORECASE)
 
 _UNDATED_AI_MARKER = "[AI Analysis]:"
+
+#: The metadata key naming the translation of one file's own part. ``core`` sets
+#: it per file when it builds that file's patch; it is never part of a record,
+#: whose ``translations`` map covers the whole group.
+FILE_TRANSLATION_KEY = "_file_translation"
+
+#: The longest translation a UserComment carries, in characters. A longer one is
+#: left out whole. The comment is stored at up to two bytes per character and
+#: shares one 64 KB EXIF block with every other EXIF tag and the thumbnail; past
+#: that ExifTool splits the block in a way most readers do not understand, and
+#: reports only a minor warning.
+MAX_COMMENT_TRANSLATION_CHARS = 12_000
 
 #: A run of line breaks inside a keyword, folded to one space: ExifTool takes
 #: arguments one per line once they travel as an argument file.
@@ -330,8 +343,34 @@ def merge_user_comment(existing: Any, ai_block: str) -> str:
     return f"{user_text}\n\n{ai_block}" if user_text.strip() else ai_block
 
 
+def _translation_section(meta: dict[str, Any]) -> str | None:
+    """Render this file's translation as the closing section of its AI block.
+
+    Args:
+        meta: The metadata, read for :data:`FILE_TRANSLATION_KEY` and for
+            ``translation["target_language"]``.
+
+    Returns:
+        ``[Translation (<language>)]`` on its own line followed by the text, or
+        ``None`` when the file has no translation of its own or one longer
+        than :data:`MAX_COMMENT_TRANSLATION_CHARS`.
+    """
+    text = _clean_str(meta.get(FILE_TRANSLATION_KEY))
+    details = meta.get("translation")
+    if (
+        text is None
+        or len(text) > MAX_COMMENT_TRANSLATION_CHARS
+        or not isinstance(details, dict)
+    ):
+        return None
+    return f"[Translation ({details.get('target_language')})]\n{text}"
+
+
 def _user_comment_value(meta: dict[str, Any]) -> str | None:
     """The UserComment for ``meta``: its own comment merged with its AI block.
+
+    The AI block is the analysis followed by this file's translation, if any.
+    Both sit after the AI marker, so the next run replaces both.
 
     ``meta["userComment"]`` is the file's real ``EXIF:UserComment``. With no AI
     text the comment is returned as it stands, which is what the changeset's
@@ -340,6 +379,9 @@ def _user_comment_value(meta: dict[str, Any]) -> str | None:
     """
     existing = _clean_str(meta.get("userComment"))
     ai_block = _clean_str(meta.get("analysis_notes")) or _clean_str(meta.get("ai_caption"))
+    translation = _translation_section(meta)
+    if translation is not None:
+        ai_block = f"{ai_block or _UNDATED_AI_MARKER}\n\n{translation}"
     if ai_block is None:
         return existing
     return merge_user_comment(existing, ai_block)

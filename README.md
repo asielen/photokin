@@ -355,7 +355,7 @@ ExifTool reads the metadata a file already holds (`-r`) and writes the analysis 
 
 | Result field | Tag |
 |---|---|
-| `ai_caption` (the AI analysis) | `EXIF:UserComment`, below any note already there — a re-run replaces only its own earlier `[AI Analysis]` block |
+| `ai_caption` (the AI analysis) | `EXIF:UserComment`, below any note already there — a re-run replaces only its own earlier `[AI Analysis]` block. With `--translate`, the block also holds a `[Translation (<language>)]` section after the analysis |
 | `caption` (the verbatim transcription) | `XMP-dc:Description` |
 | `keywords` | `XMP-dc:Subject`, with each change also made to `XMP-lr:HierarchicalSubject` (which Lightroom reads first) and `IPTC:Keywords`. A hierarchical entry such as `People|Ruth` is kept as it is, and `Ruth` or `People` is never added beside it as a flat entry. A keyword IIM cannot store exactly — characters outside Latin, or longer than 64 bytes — goes to the two XMP tags only |
 | `title` | `XMP-dc:Title` |
@@ -438,6 +438,61 @@ photokin letter.jpg --sidecar-md all
 ```
 
 That writes `letter.md` beside `letter.jpg`. The frontmatter's exact shape and chunked-document details are covered under [Markdown transcript sidecars](#markdown-transcript-sidecars-for-documents) in Advanced usage.
+
+## Translating the transcription: --translate
+
+`--translate LANG` translates what was transcribed into another language. `LANG` is free text, such as `en`, `English` or `fr`.
+
+```bash
+photokin register/ -rs --translate en
+```
+
+Once a group's transcription is final, photokin makes one more text-only call for it. No images are sent, and a group with no transcribed text makes no call, so the extra cost is one text-only call per group with text. A very long document (over about 12,000 characters of transcription) is translated in several calls, split between pages. `caption` and `transcriptions` are never altered: the translation is always stored beside them.
+
+A failed translation call never costs you the analysis. If the call times out, loses its connection or comes back unusable, photokin logs a warning and the record is emitted as it would have been without `--translate`. If some of a long document's calls failed, the record holds the parts that came back and the warning names the missing ones.
+
+Each record of a translated group gains two keys:
+
+- `translations`: a map from part label (`"Front"`, `"Back"`, `"Page 1"`, ...) to that part's translation.
+- `translation`: an object with `target_language`, `source_language` and `notes`, plus two lists of part labels that are present only when they hold something: `skipped_parts`, the parts the model chose not to translate, such as one already in the target language, and `unanswered_parts`, the parts the model was sent and returned nothing for, such as one that is only `[illegible]`.
+
+The translation lands in three places:
+
+- The JSON or NDJSON output, always.
+- The Markdown sidecar, when one is written, as a `## Translation (<language>) — <part label>` section.
+- With `-w`, the AI block of `EXIF:UserComment`, as a `[Translation (<language>)]` section after the AI analysis. Your own note above the block is left alone. A later `-w` run without `--translate` rewrites the whole block and so removes the translation from the file. A translation longer than 12,000 characters is left out of the file's comment, with a warning, because a larger comment can push a JPEG's EXIF block past the 64 KB it can hold; it stays in the results and the sidecar.
+
+`--translate` needs a model call, so it is refused beside `--generate-manifest` and the rename modes.
+
+### Translating an earlier run: --from-results
+
+If the photos are already transcribed, `--from-results` translates the transcriptions in that run's results file instead of analyzing the photos again. It takes the place of the input:
+
+```bash
+photokin --translate en --from-results register.ndjson --output-file register-en.ndjson
+```
+
+It reads both formats photokin writes, `.ndjson` and the aggregate `.json`, including a results document redirected from stdout. The output holds the same records with `translations` and `translation` added, in the same format, and goes to `--output-file` or stdout. The file you read is never changed, and `--output-file` may not name it.
+
+No image is sent. There is one text-only call per group, however many files share its transcription. These records are kept as they are, with no call:
+
+- Records with no transcribed text, and error records.
+- Records already translated into the same `LANG`. A part in `skipped_parts` or `unanswered_parts` counts as done and is not sent again. A translation into another language is replaced. `en` and `English` count as different, so use the same spelling each time.
+- Every record of a group whose call failed, including one that timed out. The run goes on to the next group. Run the command again on the output to retry only those. If every call failed, the run exits 2.
+
+If three groups in a row fail to reach the provider, the connection is probably down, so the run stops making calls. The remaining records are passed on untranslated, the output is still written, `-s` and `-w` still act on what was translated, and the run exits 2. An error every call would repeat, such as a rejected key, also exits 2 and keeps the translations made before it, but `-s` and `-w` do not run. Either way, run the command again on the output to finish.
+
+When some of a long group's calls failed, the group is only partly translated: it keeps the parts it got, and the next time you run the command on the output only the missing parts are sent and added to them. The closing log line counts the three outcomes: `Translated 12 group(s); 1 only partly; 0 failed.` The run's `complete` record carries the same counts as `groups_translated`, `groups_partial` and `groups_failed`, plus `groups_not_attempted`, which is above 0 only when the run was cancelled or stopped early.
+
+Three flags act on every record that holds the translation when the run ends, including one translated earlier:
+
+- `-s` (or `--sidecar-md`) rewrites the Markdown sidecars with the translation in them. Edits you made to a sidecar by hand are lost. An image that has moved since gets no sidecar.
+- `-w` writes the translation into `EXIF:UserComment` and touches no other tag. The file's current comment is read first, so your own note above the AI block is kept; the AI block becomes the analysis from the results file plus the translation. Files a manifest marked `write: false` are left out. An aggregate `.json` from before 0.10.0 does not record that mark, and the run warns you.
+- `--changeset true` alone records those writes without applying them. Without `--output-file`, the changeset is `<results name>_translation_changeset.ndjson`, so the earlier run's changeset stays usable for `--revert-changeset`.
+
+`--dry-run` shows how many groups would be translated and how many are skipped, and why. The provider, model and `--photo-context-*` flags work as usual. `-r`, `--back`, `--meta` and `--output-sidecars` belong to an analysis and are refused; grouping and image settings have no effect.
+
+In an `.ndjson` output, the earlier run's `run: ...` records are kept where they were, so the file can hold more than one `complete`. This run's own is the last line.
 
 ## Managing API keys
 
@@ -592,6 +647,8 @@ Dear Mother,
 We arrived in Le Mans yesterday, tired but glad to be off the train at last.
 ```
 
+With [`--translate`](#translating-the-transcription---translate), a `## Translation (<language>) — <part label>` section follows the transcription, and the frontmatter gains `translation_language` and `translation_source_language`.
+
 A key with nothing to say is omitted — a file with no location guess writes no `location` key. When a chunked document's consolidation pass (see below) corrects a page number, `page` carries the corrected value and the filename's own number is kept alongside as `page_from_filename`. When nothing can be attributed to this file specifically, the body falls back to the whole group's caption block and the frontmatter marks it `transcription_scope: group`.
 
 A sidecar is derived output, the same as the JSON one `--output-sidecars` writes: a re-run overwrites it outright rather than merging with what's already there, unlike the caption block written into the image itself, which is merged section by section (see [Captions](#captions)).
@@ -669,6 +726,8 @@ If you are processing a large number of photos related to a single event, you ca
 | `--output-sidecars`        | Also write a per-photo sidecar JSON next to each image (default off) |
 | `--sidecar-md {off,auto,all}` | Also write a per-part Markdown transcript sidecar next to each image. `off`: nothing (default). `all`: every emitted file except crops. `auto`: only for a group whose category is `Document` or `Postcard` |
 | `-s`                       | Shorthand for `--sidecar-md auto`; combines with the other short flags as `-rws`. A `--sidecar-md` value that contradicts it is an error rather than a guess, and like `-w` and `-v` it is refused beside `--generate-manifest`, which makes no model call |
+| `--translate LANG`         | Translate each group's transcription into `LANG`, such as `en` or `French` (default: off). One extra text-only call per group with text; the transcription is never changed. See [Translating the transcription](#translating-the-transcription---translate) |
+| `--from-results PATH`      | With `--translate`, in place of the input: translate an earlier run's results file (`.ndjson` or `.json`) without sending any photo. See [Translating an earlier run](#translating-an-earlier-run---from-results) |
 | `--max-images-per-call N`  | Cap on images sent in one model call. A group whose payload exceeds it is split into contiguous chunks (a front/back pair is never split across chunks) plus one text-only consolidation call that merges the chunks' metadata and corrects page order; a group at or under it is unaffected (default 8, `0` disables chunking) |
 | `--generate-manifest PATH` | Write the manifest folder or single-photo input would be grouped into, then exit without calling the model (not valid with manifest input) |
 | `--batch-id ID`            | Identifier added to each record on the `.ndjson` streaming path, and used to name debug-dump files. It does not appear in the aggregate `.json` or on stdout |
@@ -820,9 +879,9 @@ Whenever `--output-file` names a `.ndjson` destination, the file carries `run: .
 | `exiftool_apply` | After `-w` applies the changeset, if one was written | `summary`: files seen/written, tags written, errors, warnings |
 | `complete` | The run finished (whether or not every group succeeded — "every group failed" is not a fatal error in manifest mode; see [When calls fail](https://github.com/asielen/photokin/blob/v0.6.0/photokin/README.md#when-calls-fail)) | `items_recorded` (one per manifest item), `files_recorded` (one per file; fewer when items share a path), `groups_failed`, `files_unsent` |
 | `cancelled` | The run stopped early via `--cancel-file` (below) | Same fields, counting only what completed before the stop |
-| `fatal` | Any refusal or unrecoverable error, at any point after `start` | `error`: `{"type": ..., "message": ...}` |
+| `fatal` | Any refusal or unrecoverable error, at any point after `start` | `error`: `{"type": ..., "message": ...}`. When a `--from-results` run stopped because the connection looked down, `type` is `connection_lost` and the record also carries that run's `groups_*` counts |
 
-A run always ends with exactly one of `complete`, `cancelled`, or `fatal` — a caller can wait for any of the three as the definitive "done" signal, rather than inferring completion from the line count, which breaks the moment per-file emission ever changes shape (this happened once already, before the envelope existed).
+A run always ends with exactly one of `complete`, `cancelled`, or `fatal` — a caller can wait for any of the three as the definitive "done" signal, rather than inferring completion from the line count, which breaks the moment per-file emission ever changes shape (this happened once already, before the envelope existed). The one exception is a [`--from-results`](#translating-an-earlier-run---from-results) output, which also keeps the earlier run's envelope records; there, only the last one is this run's.
 
 Two destinations are deliberately exempt. `--dry-run` never opens the envelope — that flag's whole point is that nothing is touched, and the envelope is a destination like any other. `--generate-manifest` beside `--output-file` is refused outright before either can be written (see [All flags](#output)), so there is never a results file for it to open.
 
@@ -866,7 +925,7 @@ Prints this build's contract as JSON and exits, before any input is required —
 
 ```json
 {
-  "version": "0.9.1",
+  "version": "0.10.0",
   "ndjson_schema_version": 3,
   "changeset_schema_version": 6,
   "canonical_tags": {
@@ -910,6 +969,7 @@ Prints this *invocation's* fully resolved settings as JSON and exits, before any
   "grouping": {"group_by": "object", "max_images_per_call": 8},
   "confidence_thresholds": {"date": 0.6, "date_min": 0.4, "location": 0.7},
   "sidecar_md": "off",
+  "translate_to": null,
   "update_vocab": true,
   "changeset_requested": false,
   "exiftool": {

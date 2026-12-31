@@ -49,6 +49,7 @@ Code map:
 - _run_rename_mode          --rename: plan a folder/manifest's rename, preview or apply it
 - _run_rename_finish        --rename-finish: companions only, images renamed elsewhere
 - _run_rename_undo_or_resume  --rename-undo / --rename-resume: read the journal back
+- _run_from_results           --from-results: translate an earlier run's results file
 - _run_revert_changeset       --revert-changeset: put a run's files back
 - main                      PUBLIC: resolve the input, print the plan, run it
 """
@@ -66,12 +67,12 @@ import sys
 import tempfile
 import threading
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any, NamedTuple, NoReturn
 
-from . import cli_messages, rename_apply, utils
+from . import cli_messages, rename_apply, results_translation, utils
 from .utils import Config, normalize_path
 from .canonical import (
     CANONICAL_DATE_TAG,
@@ -384,6 +385,7 @@ _KIND_LABELS: dict[str, str] = {
     "folder": "a folder",
     "manifest": "a manifest",
     "photo": "a single photo",
+    "results": "a results file",
 }
 
 #: The extensions a folder is searched for, for the error that names them.
@@ -444,6 +446,9 @@ examples:
 
   # Any OpenRouter-hosted vision model (Kimi, Qwen-VL, ...) via one API key
   %(prog)s ./scans/ --provider openrouter --openrouter-model moonshotai/kimi-k3
+
+  # Translate an earlier run's results, without sending the photos again
+  %(prog)s --translate en --from-results results.ndjson --output-file results-en.ndjson
 
   # Check how a folder would be grouped, without calling the model
   %(prog)s ./scans/ --generate-manifest scans-manifest.json
@@ -1085,6 +1090,7 @@ _RENAME_MODE_FLAGS: tuple[tuple[str, str], ...] = (
 #: Given without that mode they would be ignored without a word, so they are
 #: refused instead, as ``--back`` on a folder is.
 _MODE_ONLY_FLAGS: tuple[tuple[str, str, str, str], ...] = (
+    ("--from-results", "from_results", "--translate", "translate"),
     *((flag, dest, "--rename", "rename") for flag, dest in (
         ("--plan-out", "plan_out"),
         ("--digits", "digits"),
@@ -1149,46 +1155,89 @@ def _given_sidecar_request(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _refuse_rename_mode_sidecar_flags(args: argparse.Namespace) -> None:
-    """Refuse ``-s`` and a non-off ``--sidecar-md`` beside any rename mode.
+def _given_translate_request(args: argparse.Namespace) -> str | None:
+    """Return the ``--translate`` request as a pasteable flag, or ``None``.
 
-    Every rename mode returns before analysis, so a transcript sidecar request
-    would be silently discarded -- the same reasoning
-    :func:`_refuse_generate_manifest_sidecar_flags` applies to
+    Args:
+        args: The parsed namespace.
+
+    Returns:
+        ``"--translate <language>"``, quoted when the language holds a space,
+        or ``None`` when the flag was not given.
+    """
+    if args.translate is None:
+        return None
+    language = args.translate.strip()
+    if not language or " " in language:
+        language = f'"{language}"'
+    return f"--translate {language}"
+
+
+def _validate_translate(args: argparse.Namespace) -> None:
+    """Strip ``--translate``'s language in place and refuse an empty one.
+
+    Args:
+        args: The parsed namespace.
+
+    Raises:
+        SystemExit: With code 2 when the value is empty or only whitespace.
+    """
+    if args.translate is None:
+        return
+    args.translate = args.translate.strip()
+    if not args.translate:
+        _exit_with_usage_error(*cli_messages.translate_language_is_empty())
+
+
+def _refuse_rename_mode_analysis_flags(args: argparse.Namespace) -> None:
+    """Refuse a sidecar or translation request beside any rename mode.
+
+    Every rename mode returns before analysis, so either request would be
+    silently discarded -- the same reasoning
+    :func:`_refuse_generate_manifest_analysis_flags` applies to
     ``--generate-manifest``.
 
     Args:
         args: The parsed namespace, before ``-s``'s expansion is written back.
 
     Raises:
-        SystemExit: With code 2 when a sidecar flag rides a rename mode.
+        SystemExit: With code 2 when such a flag rides a rename mode.
     """
     modes = _given_rename_modes(args)
-    requested = _given_sidecar_request(args)
-    if modes and requested is not None:
-        _exit_with_usage_error(*cli_messages.rename_with_sidecar(modes[0], requested))
+    if not modes:
+        return
+    for requested, verb in (
+        (_given_sidecar_request(args), "write"),
+        (_given_translate_request(args), "translate"),
+    ):
+        if requested is not None:
+            _exit_with_usage_error(
+                *cli_messages.rename_with_analysis_flag(modes[0], requested, verb)
+            )
 
 
-def _refuse_generate_manifest_sidecar_flags(args: argparse.Namespace) -> None:
-    """Refuse ``-s`` and a non-off ``--sidecar-md`` beside ``--generate-manifest``.
+def _refuse_generate_manifest_analysis_flags(args: argparse.Namespace) -> None:
+    """Refuse a sidecar or translation request beside ``--generate-manifest``.
 
-    A transcript sidecar is written from an analysis, and ``--generate-manifest``
+    Both are produced from an analysis, and ``--generate-manifest``
     exits before any model call -- the same reasoning
     :func:`_refuse_generate_manifest_write_flags` applies to ``-w`` and the dump
-    bundle. Before this guard the sidecar request was silently discarded, which
-    is exactly the inconsistency the other bundles' refusals exist to prevent.
+    bundle.
 
     Args:
         args: The parsed namespace, before ``-s``'s expansion is written back.
 
     Raises:
-        SystemExit: With code 2 when a sidecar flag rides the manifest run.
+        SystemExit: With code 2 when such a flag rides the manifest run.
     """
-    requested = _given_sidecar_request(args)
-    if requested is not None:
-        _exit_with_usage_error(
-            *cli_messages.generate_manifest_with_write_flag(requested, "write", requested)
-        )
+    for requested, verb in (
+        (_given_sidecar_request(args), "write"),
+        (_given_translate_request(args), "translate"),
+    ):
+        if requested is not None:
+            _exit_with_usage_error(
+                *cli_messages.generate_manifest_with_write_flag(requested, verb, requested)
+            )
 
 
 def _resolve_sidecar_bundle(args: argparse.Namespace) -> str:
@@ -1248,6 +1297,43 @@ def _derive_changeset_path(resolved: ResolvedInput, out_path: str | None) -> str
     else:
         base_dir, stem = resolved.directory, resolved.stem
     return os.path.join(base_dir, f"{stem}_changeset.ndjson" if stem else "changeset.ndjson")
+
+
+def _build_config(args: argparse.Namespace, *, manifest: dict | None = None) -> Config:
+    """Build the run configuration from the resolved flags.
+
+    Args:
+        args: The parsed namespace, with ``-s`` and ``-v`` expanded and the
+            provider resolved.
+        manifest: The manifest document, which may carry the photo context.
+
+    Returns:
+        The configuration.
+    """
+    cfg = Config(
+        model=args.openai_model,
+        # The generate-manifest path leaves the provider unresolved; the
+        # literal here only keeps the dataclass field a string it never reads.
+        provider=args.provider or "openai",
+        provider_name=utils.provider_display_name(args.provider),
+        claude_model_name=args.claude_model,
+        gemini_model_name=args.gemini_model,
+        openrouter_model_name=args.openrouter_model,
+        jpeg_quality=args.jpeg_quality,
+        no_update_vocab=args.no_update_vocab,
+        max_edge=(None if (args.max_edge in (None, 0)) else args.max_edge),
+        group_by=args.group_by,
+        page_grouping=args.page_grouping,
+        sidecar_md=args.sidecar_md,
+        translate_to=args.translate,
+        max_images_per_call=args.max_images_per_call,
+        max_group_pages=args.max_group_pages,
+        date_confidence_threshold=args.date_confidence_threshold,
+        date_min_confidence=args.date_min_confidence,
+        location_confidence_threshold=args.location_confidence_threshold,
+    )
+    _apply_common_cfg(cfg, args, manifest=manifest)
+    return cfg
 
 
 def _apply_common_cfg(cfg: Config, args: argparse.Namespace, *, manifest: dict | None = None) -> None:
@@ -1413,7 +1499,8 @@ def _build_show_config(args: argparse.Namespace) -> dict:
 
     Raises:
         SystemExit: With code 2 when ``-w`` or ``-s`` contradicts an explicit
-            flag beside it -- the same refusal a real run would give.
+            flag beside it, or ``--translate`` is empty -- the same refusal a
+            real run would give.
     """
     selected_provider: str | None
     try:
@@ -1423,6 +1510,7 @@ def _build_show_config(args: argparse.Namespace) -> dict:
 
     changeset_flag, exiftool_write = _resolve_write_bundle(args)
     sidecar_md = _resolve_sidecar_bundle(args)
+    _validate_translate(args)
 
     args.exiftool_write = exiftool_write
     ecfg = _resolve_exiftool_config(args)
@@ -1483,6 +1571,7 @@ def _build_show_config(args: argparse.Namespace) -> dict:
             "location": args.location_confidence_threshold,
         },
         "sidecar_md": sidecar_md,
+        "translate_to": args.translate,
         "update_vocab": not args.no_update_vocab,
         "changeset_requested": changeset_flag == "true",
         "exiftool": {
@@ -1722,7 +1811,8 @@ def _analysis_protected_paths(
 
     Args:
         resolved: The run's input, already classified.
-        loaded_manifest: The manifest document, for manifest input; ``None``
+        loaded_manifest: The manifest document, for manifest input, or the
+            stored files as manifest items, for a results file; ``None``
             otherwise.
         args: The parsed namespace, read for the read-only paths it names and
             for the two sidecar switches.
@@ -1734,8 +1824,8 @@ def _analysis_protected_paths(
     protected: list[_ProtectedPath] = []
     if resolved.kind == "folder":
         images = utils.list_folder_images(resolved.path)
-    elif resolved.kind == "manifest":
-        protected.append(_ProtectedPath(resolved.path, "the manifest this run reads"))
+    elif resolved.kind in ("manifest", "results"):
+        protected.append(_ProtectedPath(resolved.path, f"the {resolved.kind} this run reads"))
         items = (loaded_manifest or {}).get("items") or []
         images = [path for item in items if (path := normalize_path(item.get("path")))]
     else:
@@ -1759,7 +1849,7 @@ def _analysis_protected_paths(
     if args.sidecar_md != utils.SIDECAR_MD_OFF:
         sidecar_items = (
             [item for item in items if item.get("path")]
-            if resolved.kind == "manifest"
+            if resolved.kind in ("manifest", "results")
             else [{"path": path} for path in images]
         )
         protected.extend(
@@ -2035,6 +2125,20 @@ def _render_sidecar_clause(sidecar_md: str) -> str:
     return "none (--sidecar-md off)"
 
 
+def _render_translate_clause(translate_to: str | None) -> str:
+    """Describe what ``--translate`` will add, for the plan summary.
+
+    Args:
+        translate_to: The target language, or ``None``.
+
+    Returns:
+        The language and the extra cost, or a ``none (...)`` clause.
+    """
+    if translate_to is None:
+        return "none (--translate not given)"
+    return f"into {translate_to}, one extra text-only model call per group with text"
+
+
 def _render_write_clause(
     ecfg: ExiftoolConfig,
     *,
@@ -2171,7 +2275,10 @@ def _apply_exiftool_changeset(
 
 
 def _refuse_rename_mode_conflicts(args: argparse.Namespace) -> None:
-    """Refuse combining ``--rename``, its executor commands, or ``--generate-manifest``.
+    """Refuse combining two of the modes that each drive a run on their own.
+
+    Those are ``--rename``, its executor commands, ``--generate-manifest`` and,
+    beside any of them or ``--revert-changeset``, ``--from-results``.
 
     Each of these runs on its own and stops the run before a provider client
     can be built (``docs/rename-mode.md`` section 7, mirroring the
@@ -2185,6 +2292,16 @@ def _refuse_rename_mode_conflicts(args: argparse.Namespace) -> None:
         SystemExit: With code 2 when more than one mode flag was given.
     """
     given = _given_rename_modes(args)
+    if args.from_results is not None:
+        for flag, chosen in (
+            *((mode, True) for mode in given),
+            ("--revert-changeset", args.revert_changeset is not None),
+            ("--generate-manifest", args.generate_manifest is not None),
+        ):
+            if chosen:
+                _exit_with_usage_error(
+                    *cli_messages.rename_mode_conflict(flag, "--from-results")
+                )
     if len(given) > 1:
         _exit_with_usage_error(*cli_messages.rename_mode_conflict(given[0], given[1]))
     if given and args.generate_manifest:
@@ -2956,6 +3073,302 @@ def _run_revert_changeset(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _load_stored_results(value: str) -> tuple[ResolvedInput, results_translation.StoredResults]:
+    """Read the file ``--from-results`` names.
+
+    Args:
+        value: The path exactly as the user typed it.
+
+    Returns:
+        The input, and the results in it.
+
+    Raises:
+        SystemExit: With code 2 when the file is missing or is not a photokin
+            results file.
+    """
+    path = _input_path(value)
+    if not os.path.isfile(path):
+        _exit_with_usage_error(*cli_messages.flag_path_not_found("--from-results", value))
+    try:
+        stored = results_translation.load_results(path)
+    except (OSError, ValueError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        _exit_with_usage_error(*cli_messages.results_file_is_unusable(value, reason))
+    return _resolved_input("results", path, value), stored
+
+
+def _translation_exiftool_config(args: argparse.Namespace) -> ExiftoolConfig:
+    """Resolve the ExifTool settings, narrowed to the one tag a translation is in.
+
+    Args:
+        args: The parsed namespace, with ``-w`` expanded.
+
+    Returns:
+        The configuration, whose only field is ``EXIF:UserComment``.
+
+    Raises:
+        SystemExit: With code 2 when writes are on and the allow-list leaves
+            that tag out.
+    """
+    ecfg = _resolve_exiftool_config(args)
+    fields = tuple(
+        tag for tag in ecfg.fields if tag.casefold() == CANONICAL_USER_COMMENT_TAG.casefold()
+    )
+    if ecfg.enabled and args.changeset == "true" and not fields:
+        _exit_with_usage_error(
+            *cli_messages.exiftool_fields_lack_user_comment(",".join(ecfg.fields))
+        )
+    return replace(ecfg, fields=fields)
+
+
+def _translation_changeset_path(resolved: ResolvedInput, out_path: str | None) -> str:
+    """Return where a translation's changeset goes.
+
+    Named after the output file as any run's is. Without one it is not named
+    after the input alone: that is where the earlier run's own changeset is,
+    the only record of what the files held before it.
+
+    Args:
+        resolved: The results file.
+        out_path: The ``--output-file`` value, or ``None``.
+
+    Returns:
+        The changeset path.
+    """
+    return _derive_changeset_path(
+        replace(resolved, stem=f"{resolved.stem}_translation"), out_path
+    )
+
+
+def _preflight_translation_destinations(
+    args: argparse.Namespace,
+    resolved: ResolvedInput,
+    stored: results_translation.StoredResults,
+    changeset_path: str | None,
+) -> None:
+    """Refuse a destination that is needed by the run, shared, or not writable.
+
+    Args:
+        args: The parsed namespace.
+        resolved: The results file.
+        stored: The results in it.
+        changeset_path: Where the changeset goes, or ``None``.
+
+    Raises:
+        SystemExit: With code 2 for the first unusable destination.
+    """
+    destinations = [
+        (role, path)
+        for role, path in (
+            ("--log-file", args.log_file),
+            ("--output-file", args.output_file),
+            ("--changeset output", changeset_path),
+        )
+        if path
+    ]
+    _preflight_destinations_are_distinct(destinations)
+    protected = [
+        *_analysis_protected_paths(
+            resolved,
+            {"items": [{**file.placement, "path": file.path} for file in stored.files]},
+            args,
+        ),
+        _ProtectedPath(
+            _derive_changeset_path(resolved, resolved.path), "the earlier run's changeset"
+        ),
+    ]
+    for role, path in destinations:
+        _preflight_output_file(
+            path, role=role, protects=protected, creates_its_parent=role == "--log-file"
+        )
+
+
+def _run_from_results(args: argparse.Namespace) -> None:
+    """``--translate LANG --from-results PATH``: translate an earlier run's results.
+
+    Args:
+        args: The parsed namespace, with ``--translate`` validated.
+
+    Raises:
+        SystemExit: With code 2 for a usage error, when every translation
+            failed, when the connection was lost, or when every requested write
+            failed.
+        ProviderApiError: An error every later call would repeat.
+    """
+    given_input = next(
+        (value for value in (args.input_path, args.folder, args.manifest) if value is not None),
+        None,
+    )
+    if given_input is not None:
+        _exit_with_usage_error(*cli_messages.from_results_takes_no_input(given_input))
+    for flag, given in (("-r", args.read), ("--output-sidecars", args.output_sidecars)):
+        if given:
+            _exit_with_usage_error(*cli_messages.from_results_reads_no_photos(flag))
+    resolved, stored = _load_stored_results(args.from_results)
+    _validate_single_photo_flags(args, resolved)
+    out_path = args.output_file
+    if out_path and not out_path.lower().endswith(stored.extension):
+        _exit_with_usage_error(*cli_messages.results_format_mismatch(out_path, stored.extension))
+
+    args.changeset, args.exiftool_write = _resolve_write_bundle(args)
+    changeset_requested = args.changeset == "true"
+    if args.exiftool_write == "true" and not changeset_requested:
+        _exit_with_usage_error(*cli_messages.write_needs_changeset())
+    args.debug_dump_llm_request, args.debug_dump_hydration = _resolve_verbose_bundle(args)
+    args.sidecar_md = _resolve_sidecar_bundle(args)
+    ecfg = _translation_exiftool_config(args)
+
+    args.provider = _resolve_provider(args.provider)
+    cfg = _build_config(args)
+    if args.verbose and not args.log_file:
+        args.log_file = os.path.join(cfg.debug_dump_dir or "debug", f"{args.batch_id or 'run'}.log")
+    changeset_path = (
+        _translation_changeset_path(resolved, out_path) if changeset_requested else None
+    )
+    _preflight_translation_destinations(args, resolved, stored, changeset_path)
+    # A changeset alone needs the read too: without it the proposed comment
+    # would drop the note a person wrote above the AI block.
+    _preflight_exiftool(
+        ecfg, changeset_requested=changeset_requested, read_requested=changeset_requested
+    )
+    if args.log_file:
+        _attach_log_file_handler(args.log_file)
+
+    todo = results_translation.plan_translation(stored, args.translate)
+    plan = cli_messages.TranslationRunPlan(
+        input_location=os.path.abspath(resolved.path),
+        file_count=sum(1 for _file in stored.files),
+        group_count=len(stored.groups),
+        groups_to_translate=len(todo.pending),
+        groups_without_text=todo.without_text,
+        groups_already_translated=todo.already_translated,
+        failed_files=stored.failed_files,
+        translate_to=args.translate,
+        output=_render_output_clause(out_path),
+        changeset=changeset_path or "none (--changeset false)",
+        write=_render_write_clause(
+            ecfg,
+            changeset_requested=changeset_requested,
+            exiftool_write=args.exiftool_write,
+            dry_run=args.dry_run,
+        ),
+        sidecars=_render_sidecar_clause(cfg.sidecar_md),
+        provider=cfg.provider_name,
+        model=utils.resolve_model_for_provider(cfg),
+        dry_run=args.dry_run,
+    )
+    logger.info("%s", plan.render())
+    if not stored.knows_placement and (
+        changeset_requested or cfg.sidecar_md != utils.SIDECAR_MD_OFF
+    ):
+        logger.warning(
+            "%s does not record which files a manifest marked write: false, so none is "
+            "left out of -s or -w.",
+            args.from_results,
+        )
+    if args.dry_run:
+        return
+
+    _open_run_envelope_deferred(out_path, batch_id=args.batch_id)
+    if _active_run_envelope is not None:
+        _active_run_envelope.append({"run": "plan", "plan": plan.as_dict()})
+    outcome = _write_translated_results(stored, cfg, args)
+    if cfg.sidecar_md != utils.SIDECAR_MD_OFF:
+        results_translation.write_translated_sidecars(stored, cfg)
+    if changeset_path:
+        with open(changeset_path, "w", encoding="utf-8") as changeset:
+            results_translation.propose_translation_writes(
+                stored,
+                cfg,
+                hydrator=make_manifest_hydrator(ecfg),
+                changeset_writer=lambda line: print(line, file=changeset),
+            )
+    if _apply_exiftool_changeset(
+        ecfg=ecfg,
+        changeset_path=changeset_path,
+        out_path=out_path,
+        strict=True,
+        batch_id=args.batch_id,
+    ):
+        _exit_with_usage_error(*cli_messages.every_write_failed())
+    if (
+        outcome["groups_failed"]
+        and not outcome["aborted"]
+        and not (outcome["groups_translated"] or outcome["groups_partial"])
+    ):
+        _exit_with_usage_error(*cli_messages.every_translation_failed())
+    logger.info(
+        "Translated %d group(s); %d only partly; %d failed.",
+        outcome["groups_translated"],
+        outcome["groups_partial"],
+        outcome["groups_failed"],
+    )
+    if _active_run_envelope is not None:
+        ending: dict = {"run": "cancelled" if outcome["cancelled"] else "complete"}
+        if outcome["aborted"]:
+            message = "the connection looks down; the remaining groups were not attempted."
+            ending = {"run": "fatal", "error": {"type": "connection_lost", "message": message}}
+        _active_run_envelope.append(
+            ending | {name: count for name, count in outcome.items() if name.startswith("groups_")}
+        )
+    if outcome["aborted"]:
+        sys.exit(2)
+
+
+def _write_translated_results(
+    stored: results_translation.StoredResults, cfg: Config, args: argparse.Namespace
+) -> dict:
+    """Translate the results and write them where the run's output goes.
+
+    NDJSON is written line by line as groups finish; an aggregate document is
+    written once, at the end, or when an error stops a run that has translated
+    something.
+
+    Args:
+        stored: The results, updated in place.
+        cfg: The run configuration.
+        args: The parsed namespace, read for the destination and cancel file.
+
+    Returns:
+        What :func:`results_translation.translate_results` returned.
+
+    Raises:
+        ProviderApiError: An error every later call would repeat.
+        OSError: A file could not be read or written.
+    """
+    cancel_path = args.cancel_file
+
+    def _translate(line_writer: Callable[[str], None] | None = None) -> dict:
+        return results_translation.translate_results(
+            stored,
+            cfg,
+            line_writer=line_writer,
+            should_cancel=(lambda: os.path.exists(cancel_path)) if cancel_path else None,
+        )
+
+    if stored.document is None:
+        if not args.output_file:
+            return _translate(print)
+        # Line buffered, so a crash loses no translation already paid for.
+        with open(args.output_file, "a", encoding="utf-8", buffering=1) as handle:
+            return _translate(lambda line: print(line, file=handle))
+
+    def _write(document: dict) -> None:
+        if args.output_file:
+            _write_aggregate_json(document, args.output_file, pretty=cfg.pretty_json)
+        else:
+            print(utils.json_text(document, indent=2 if cfg.pretty_json else None))
+
+    try:
+        outcome = _translate()
+    except (ProviderApiError, OSError):
+        if any(file.changed for file in stored.files):
+            _write(stored.document)
+        raise
+    _write(stored.document)
+    return outcome
+
+
 def _run_rename_finish(plan_path: str) -> None:
     """``--rename-finish PLAN``: rename companions whose images are already renamed.
 
@@ -3227,6 +3640,28 @@ def main() -> None:
                  "the other short flags (-rws). An explicit --sidecar-md value that "
                  "contradicts it is an error rather than a guess, the same contract "
                  "-w and -v follow.",
+        )
+        ap.add_argument(
+            "--translate",
+            metavar="LANG",
+            default=None,
+            help="Translate each group's transcription into LANG, such as en or French "
+                 "(default: off). Adds one text-only model call per group with transcribed "
+                 "text; the transcription itself is never changed. The translation goes "
+                 "into the record, into the Markdown sidecar when one is written, and "
+                 "with -w into the AI analysis in EXIF:UserComment.",
+        )
+        ap.add_argument(
+            "--from-results",
+            metavar="PATH",
+            default=None,
+            help="With --translate, in place of INPUT: translate the transcriptions in an "
+                 "earlier run's results file (.ndjson or .json) instead of analyzing "
+                 "photos. One text-only model call per group; no image is sent. The same "
+                 "records come out with the translation added, in the same format; PATH "
+                 "itself is never changed. Records already in LANG or with no text are "
+                 "kept as they are. -s rewrites the Markdown sidecars and -w writes the "
+                 "translation into EXIF:UserComment, and nothing else.",
         )
         ap.add_argument(
             "--max-images-per-call",
@@ -3562,7 +3997,7 @@ def main() -> None:
             # refusal lands in the results file.
             _refuse_mode_only_flags(args)
         _refuse_executor_dry_run(args)
-        _refuse_rename_mode_sidecar_flags(args)
+        _refuse_rename_mode_analysis_flags(args)
         if args.rename_finish is not None:
             _run_rename_finish(args.rename_finish)
             return
@@ -3609,6 +4044,10 @@ def main() -> None:
         # --- early validation ---
         if args.jpeg_quality < 1 or args.jpeg_quality > 100:
             ap.error("--jpeg-quality must be between 1 and 100")
+        _validate_translate(args)
+        if args.from_results is not None:
+            _run_from_results(args)
+            return
 
         resolved = _resolve_input(args, argv)
         loaded_manifest: dict | None = None
@@ -3626,7 +4065,7 @@ def main() -> None:
         if args.generate_manifest:
             _refuse_generate_manifest_write_flags(args)
             _refuse_generate_manifest_verbose_flags(args)
-            _refuse_generate_manifest_sidecar_flags(args)
+            _refuse_generate_manifest_analysis_flags(args)
 
         # Before the write-bundle guards: an unwritable tag name is wrong however
         # the run is configured, and saying so is more use than "add --changeset
@@ -3701,28 +4140,7 @@ def main() -> None:
         if not args.generate_manifest:
             args.provider = _resolve_provider(args.provider)
 
-        cfg = Config(
-            model=args.openai_model,
-            # The generate-manifest path leaves the provider unresolved; the
-            # literal here only keeps the dataclass field a string it never reads.
-            provider=args.provider or "openai",
-            provider_name=utils.provider_display_name(args.provider),
-            claude_model_name=args.claude_model,
-            gemini_model_name=args.gemini_model,
-            openrouter_model_name=args.openrouter_model,
-            jpeg_quality=args.jpeg_quality,
-            no_update_vocab=args.no_update_vocab,
-            max_edge=(None if (args.max_edge in (None, 0)) else args.max_edge),
-            group_by=args.group_by,
-            page_grouping=args.page_grouping,
-            sidecar_md=args.sidecar_md,
-            max_images_per_call=args.max_images_per_call,
-            max_group_pages=args.max_group_pages,
-            date_confidence_threshold=args.date_confidence_threshold,
-            date_min_confidence=args.date_min_confidence,
-            location_confidence_threshold=args.location_confidence_threshold,
-        )
-        _apply_common_cfg(cfg, args, manifest=loaded_manifest)
+        cfg = _build_config(args, manifest=loaded_manifest)
 
         # An *explicit* --log-file attaches immediately: it names its own
         # path, needs nothing from cfg.debug_dump_dir, and --generate-manifest
@@ -3854,6 +4272,7 @@ def main() -> None:
             model=utils.resolve_model_for_provider(cfg),
             dry_run=args.dry_run,
             sidecars=_render_sidecar_clause(cfg.sidecar_md),
+            translation=_render_translate_clause(cfg.translate_to),
             suggested_command=suggested_command,
             albums=tuple(album_plan_lines(buckets)),
         )

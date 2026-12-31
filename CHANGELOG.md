@@ -3,6 +3,59 @@
 All notable changes to this project are documented here, in the style of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0]
+
+### Added
+
+- **`--translate LANG` translates the transcription after it is made.** Each
+  group with transcribed text gets one extra text-only model call, or
+  several for a very long document. Records
+  gain `translations` (a map keyed by part label) and `translation`
+  (`target_language`, `source_language`, `notes` and, when some parts were
+  not translated, `skipped_parts` or, for ones the model returned nothing
+  for, `unanswered_parts`). `caption` and `transcriptions` are never
+  altered. `--dry-run` and `--show-config` show the setting.
+- **The translation is written beside the transcription.** A Markdown
+  sidecar gets a `## Translation (<language>)` section per part, and `-w`
+  adds a `[Translation (<language>)]` section to the AI block of
+  `EXIF:UserComment`, after the analysis. Library callers set
+  `Config.translate_to`. A later `-w` run without `--translate` replaces the
+  whole AI block, so it removes the translation from the file. With `-r`, an
+  earlier translation is left out of the comment sent to the model.
+- **`--translate LANG --from-results PATH` translates an earlier run.** It
+  reads the transcriptions out of that run's `.ndjson` or `.json` results
+  and makes one text-only call per group; no photo is sent. The same records
+  come out with the translation added, and the file read is never changed.
+  `-s` rewrites the Markdown sidecars, and `-w` updates `EXIF:UserComment`
+  and no other tag. Library callers use `photokin.results_translation`.
+- **Results say where each file belongs.** The aggregate document gains a
+  `files` map with each file's `group`, plus the `id`, `source_path`,
+  `sidecar_path` and `write: false` its manifest item set. An `.ndjson`
+  record gains `sidecar_path` when the manifest set one.
+- **A failed translation never costs the analysis.** A timeout, a lost
+  connection or an unusable reply on the translation call is logged, and the
+  record is emitted without a translation. A document only partly translated
+  keeps what came back and names the missing parts in a warning. Running
+  `--from-results` on the output sends only those parts and adds them; that
+  run's `complete` record counts `groups_translated`, `groups_partial`,
+  `groups_failed` and `groups_not_attempted`.
+- **`--from-results` stops when the connection is down.** After three groups
+  in a row that could not reach the provider, no further call is made: the
+  other records are passed on untranslated, the output is written, and the
+  run exits 2 with a `run: fatal` record of type `connection_lost`. An error
+  every call would repeat, such as a rejected key, also keeps the
+  translations already made.
+- **A long translation stays out of the image file.** One over 12,000
+  characters is left out of `EXIF:UserComment`, with a warning, so the
+  comment cannot push a JPEG's EXIF block past 64 KB. It stays in the
+  results and the Markdown sidecar.
+
+### Fixed
+
+- **A lost connection during the consolidation call no longer fails the
+  group.** A large document's chunk answers are kept, as they already were
+  for other consolidation failures.
+
 ## [0.9.1]
 
 ### Fixed

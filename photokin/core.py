@@ -32,6 +32,9 @@ Code map (public-facing entry points marked PUBLIC):
 - _normalize_transcriptions     keep only the per-part entries a reply's map may carry
 - _synthesize_caption           build the caption string from per-part transcriptions
 - _build_provider_client        construct the SDK client for the active provider
+- _run_text_pass                one text-only call after the image calls, parsed tolerantly
+- translate_record              translate one record's transcription in place
+- _run_final_text_passes        the opt-in passes over a finished transcription
 - _ensure_provenance_keyword    guarantee one provider/model provenance keyword
 - _should_run_archival_upload   gate Files-API upload by provider
 - _normalized_error_payload     build a provider-normalized error record
@@ -55,6 +58,9 @@ Code map (public-facing entry points marked PUBLIC):
 - build_manifest_buckets        PUBLIC: group items the way the stream will
 - _manifest_part_key            the slot an entry competes for in its variant
 - resolve_part_label            PUBLIC: the payload label a grouping entry travelled under
+- _sent_part_label / _file_translation  which part's text, and translation, is a file's own
+- _GroupSlots / _assign_group_slots  which file of a group fills each part
+- _GroupSidecars                which file of a group writes each markdown sidecar
 - _slot_rank_key                the one ordering every grouping tie-break uses
 - analyze_manifest              PUBLIC: aggregate wrapper over the stream
 - process_manifest_stream       PUBLIC: streaming NDJSON batch (the plugin path)
@@ -70,15 +76,22 @@ from pathlib import Path
 from dataclasses import dataclass
 from datetime import date
 from types import SimpleNamespace
-from typing import Callable, Dict, Any, List
+from typing import Callable, Dict, Any, Iterable, List
 from copy import deepcopy
 
 from . import chunking, doc_sidecar, utils
 from .api import call_model, extract_output_text, get_response_model
-from .errors import ProviderApiError, SELF_EXPLANATORY_ERROR_TYPES
+from .errors import (
+    SELF_EXPLANATORY_ERROR_TYPES,
+    ProviderApiError,
+    failed_call_types,
+    is_connection_failure,
+)
 from .merge import merge_record_with_original as merge_metadata
 from .canonical import (
     AI_ANALYSIS_MARKER_RE,
+    FILE_TRANSLATION_KEY,
+    MAX_COMMENT_TRANSLATION_CHARS,
     build_canonical_patch,
     canonical_values_from_metadata,
     canonical_values_from_patch,
@@ -229,6 +242,12 @@ def inject_analysis_date(ai_caption: Any, analysis_date: date | None = None) -> 
     return ai_caption
 
 
+def _is_empty_caption_body(body: str) -> bool:
+    """Whether ``body`` is blank or only a placeholder such as ``[No text visible]``."""
+    normalized = re.sub(r"[\s\[\]\(\)\-_:]+", " ", body).strip().lower()
+    return not normalized or normalized in _EMPTY_CAPTION_MARKERS
+
+
 def _strip_empty_caption_sections(caption: str) -> str:
     """Remove empty [Front]/[Back] caption sections that only contain placeholders.
 
@@ -250,9 +269,7 @@ def _strip_empty_caption_sections(caption: str) -> str:
     for match in matches:
         label = match.group(1).strip().title()
         body = (match.group(2) or "").strip()
-        normalized = re.sub(r"[\s\[\]\(\)\-_:]+", " ", body).strip().lower()
-        is_empty_marker = (not normalized) or (normalized in _EMPTY_CAPTION_MARKERS)
-        if is_empty_marker:
+        if _is_empty_caption_body(body):
             continue
         kept_sections.append(f"[{label}]\n{body}")
 
@@ -1015,6 +1032,550 @@ def _write_sidecar_document(data: Dict[str, Any], image_path: str, config: utils
     return json_path
 
 
+# === Text-only passes over a finished transcription ===
+
+
+@dataclass(frozen=True)
+class _ModelSession:
+    """What one group's calls share, so a later text-only pass can reuse it.
+
+    Attributes:
+        client: The provider client.
+        provider: The normalized provider name.
+        model_name: The model every call is made to.
+        prompt_bundle: The shared prompt items every call opens with.
+        config: The run configuration.
+        source_path: The group's main file, naming it in logs and dumps.
+        only_text_passes: Whether the run makes no image calls. An error fatal
+            to the run then propagates out of a text pass, since no image call
+            follows to raise it.
+    """
+
+    client: object
+    provider: str
+    model_name: str
+    prompt_bundle: list[dict[str, str]]
+    config: utils.Config
+    source_path: str
+    only_text_passes: bool = False
+
+    @property
+    def group_label(self) -> str:
+        """The main file's name, as log lines refer to the group."""
+        return os.path.basename(self.source_path)
+
+
+@dataclass(frozen=True)
+class _TextPass:
+    """One kind of text-only pass.
+
+    Attributes:
+        name: Names the prompt file (``<name>.txt``), the input heading, the
+            request dump and the pass in log lines.
+        fallback: What stands when the pass fails, for the log lines.
+        unusable_level: The log level of a reply that was made but cannot be used.
+        survives_refused_reply: Whether a reply the adapter will not return,
+            such as one cut off at the output limit, fails only the pass. When
+            False the ``ProviderApiError`` propagates and fails the group.
+    """
+
+    name: str
+    fallback: str
+    unusable_level: int
+    survives_refused_reply: bool
+
+
+_CONSOLIDATION_PASS = _TextPass(
+    "consolidation", "the chunk answers stand", logging.INFO, survives_refused_reply=False
+)
+_TRANSLATION_PASS = _TextPass(
+    "translation",
+    "the transcription is kept untranslated",
+    logging.WARNING,
+    survives_refused_reply=True,
+)
+
+
+def _run_text_pass(
+    text_pass: _TextPass, session: _ModelSession, payload_text: str
+) -> tuple[dict[str, Any] | None, dict | None, bool]:
+    """Make one text-only call over an analyzed group, parsed tolerantly.
+
+    No images are re-sent: the transcriptions are the evidence. A failure here
+    must not cost the group its analysis, so an unusable reply ends in ``None``
+    and a log line rather than an exception, and so does a lost connection or a
+    timeout, which some adapters do not wrap -- by the time a text pass runs the
+    group holds a complete, paid-for answer, and an error escaping to the batch
+    loop's failure handler would throw all of it away. That includes a
+    credential or model error that is fatal to the RUN: the next group's first
+    image call raises the same thing before anything has been paid for. A
+    session with ``only_text_passes`` has no such call, so there it is raised.
+
+    Args:
+        text_pass: Which pass to make.
+        session: The group's shared call state.
+        payload_text: The pass's input, as JSON.
+
+    Returns:
+        ``(parsed_reply, usage, connection_failed)``. The reply is ``None`` when
+        the call failed or its reply was empty, not usable JSON or not an
+        object; the usage is whatever a completed call reported either way,
+        since it was billed.
+
+    Raises:
+        OSError: The request dump's folder could not be made, which fails an
+            image call the same way.
+        ProviderApiError: The adapter refused to return the reply of a pass
+            whose ``survives_refused_reply`` is False, or the error is fatal to
+            a run of ``only_text_passes``.
+    """
+    config = session.config
+    name, fallback = text_pass.name, text_pass.fallback
+    items = [
+        *session.prompt_bundle,
+        {
+            "type": "input_text",
+            "text": utils._read_text(utils._resolve_prompt_file(f"{name}.txt", config)),
+        },
+        {"type": "input_text", "text": f"{name.upper()} INPUT (JSON)\n{payload_text}"},
+    ]
+    resp: object | None = None
+    usage: dict | None = None
+    dump_request = _build_llm_dump_writer(config, session.source_path, name)
+    try:
+        resp = call_model(
+            session.client,
+            session.model_name,
+            items,
+            [],
+            provider=session.provider,
+            dump_request=dump_request,
+        )
+        usage = utils.extract_usage(resp)
+        raw = extract_output_text(resp, provider=session.provider)
+    except failed_call_types() as exc:
+        if isinstance(exc, ProviderApiError) and (
+            (resp is not None and not text_pass.survives_refused_reply)
+            or (session.only_text_passes and _is_run_fatal(exc))
+        ):
+            raise
+        logger.warning(
+            "Group %s: the %s pass could not be made (%s: %s); %s and no work is lost.",
+            session.group_label,
+            name,
+            _normalized_error_payload(exc)["type"],
+            exc,
+            fallback,
+        )
+        return None, usage, is_connection_failure(exc)
+    if not raw or not raw.strip():
+        logger.log(
+            text_pass.unusable_level,
+            "Group %s: the %s pass returned nothing; %s.",
+            session.group_label,
+            name,
+            fallback,
+        )
+        return None, usage, False
+    try:
+        # No retry function: re-asking for an optional pass is worse value than
+        # keeping the answer the group already has.
+        parsed, _raw_used = utils.parse_with_retry(
+            raw, lambda: "", config=config, source_path=session.source_path
+        )
+    except json.JSONDecodeError as exc:
+        logger.log(
+            text_pass.unusable_level,
+            "Group %s: the %s reply was not usable JSON (%s); %s.",
+            session.group_label,
+            name,
+            exc,
+            fallback,
+        )
+        return None, usage, False
+    if not isinstance(parsed, dict):
+        logger.log(
+            text_pass.unusable_level,
+            "Group %s: the %s reply was not a JSON object; %s.",
+            session.group_label,
+            name,
+            fallback,
+        )
+        return None, usage, False
+    return parsed, usage, False
+
+
+#: The most transcription one translation call carries, in characters. A
+#: translation is about as long as its source, and a script the tokenizer knows
+#: poorly costs up to a token per character, so this keeps a reply inside the
+#: adapters' 16,384-token first-try output limit in the worst case. It is about
+#: eight handwritten pages.
+_TRANSLATION_CALL_MAX_CHARS = 12_000
+
+#: Labels a transcription that exists only as the group's whole caption.
+_WHOLE_CAPTION_LABEL = "Full text"
+
+#: The label that opens one part's section of a caption: a part label
+#: (:func:`part_label_for_slot`) or ``Photo``, with at most a number or variant
+#: letter and ``Back`` after it, so that a bracketed remark such as
+#: "[Note in pencil: ...]" is text. Unlike :data:`_CAPTION_LABEL_RE` it knows
+#: the pages, since here a section is only looked into, never merged.
+_SECTION_LABEL_RE = re.compile(
+    r"^[ \t]*\[(?:Page \d+|Negative|Unattributed|(?:Photo|Front|Back|Black and White|Cover"
+    r"|Folder|Mount|Envelope|Note|Sleeve)(?: (?:\d+|[a-z]))?(?: Back)?)\]",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _translatable_parts(record: dict[str, Any]) -> dict[str, str]:
+    """Return a record's transcribed text by part label, without the empty parts.
+
+    Args:
+        record: An analysis record.
+
+    Returns:
+        The ``transcriptions`` entries that hold text or, on a record without
+        that map, the whole ``caption`` under :data:`_WHOLE_CAPTION_LABEL`.
+        Empty when nothing was transcribed. A part counts as empty when every
+        labelled section of it is blank or a placeholder such as
+        ``[No text visible]``; any other part is returned whole, labels and
+        placeholders included.
+    """
+    parts = _normalize_transcriptions(record.get("transcriptions")) or (
+        _normalize_transcriptions({_WHOLE_CAPTION_LABEL: record.get("caption")}) or {}
+    )
+    return {
+        label: text
+        for label, text in parts.items()
+        if not all(map(_is_empty_caption_body, _SECTION_LABEL_RE.split(text)))
+    }
+
+
+def _clear_translation(record: dict[str, Any]) -> None:
+    """Drop a record's translation keys, in place.
+
+    Nothing filters a reply down to the schema's keys, so an analysis reply may
+    hold these already. Only what :func:`translate_record` writes is one.
+
+    Args:
+        record: An analysis record.
+    """
+    record.pop("translations", None)
+    record.pop("translation", None)
+
+
+def _recorded_strings(record: dict[str, Any], field: str) -> list[str]:
+    """Return the strings of a list field of a record's ``translation``.
+
+    Args:
+        record: An analysis record.
+        field: The field's name.
+
+    Returns:
+        The strings, in order; empty when the record has no such list.
+    """
+    details = record.get("translation")
+    entries = details.get(field) if isinstance(details, dict) else None
+    return [e for e in entries if isinstance(e, str)] if isinstance(entries, list) else []
+
+
+def _unanswered_parts(parts: Iterable[str], record: dict[str, Any]) -> list[str]:
+    """Return the parts a record's translation has yet to settle.
+
+    Args:
+        parts: The labels of the record's translatable parts.
+        record: An analysis record.
+
+    Returns:
+        The labels neither translated, nor skipped as already in the language,
+        nor recorded as ones the model returned nothing for. What is left was
+        only in calls that failed.
+    """
+    settled = {
+        *(_normalize_transcriptions(record.get("translations")) or ()),
+        *_recorded_strings(record, "skipped_parts"),
+        *_recorded_strings(record, "unanswered_parts"),
+    }
+    return [label for label in parts if label not in settled]
+
+
+def _batch_parts_by_length(parts: dict[str, str], max_chars: int) -> list[dict[str, str]]:
+    """Pack whole parts, in order, into batches of at most ``max_chars`` of text.
+
+    Example:
+        >>> _batch_parts_by_length({"Page 1": "aa", "Page 2": "bb", "Page 3": "c"}, 3)
+        [{'Page 1': 'aa'}, {'Page 2': 'bb', 'Page 3': 'c'}]
+
+    Args:
+        parts: Part label to text.
+        max_chars: The budget per batch. A longer part is a batch of its own.
+
+    Returns:
+        The batches, which together hold every part once.
+    """
+    batches: list[dict[str, str]] = []
+    batch_chars = 0
+    for label, text in parts.items():
+        if not batches or batch_chars + len(text) > max_chars:
+            batches.append({})
+            batch_chars = 0
+        batches[-1][label] = text
+        batch_chars += len(text)
+    return batches
+
+
+def _build_translation_payload(record: dict[str, Any], parts: dict[str, str], language: str) -> str:
+    """Serialize one translation call's input as JSON.
+
+    Args:
+        record: The analysis record, read for the facts that help a translator.
+        parts: Part label to transcription, for the parts this call translates.
+        language: The target language, as the user named it.
+
+    Returns:
+        The payload as pretty-printed JSON.
+    """
+    date_guess = record.get("date_guess")
+    payload = {
+        "target_language": language,
+        "about_the_object": {
+            "title": record.get("title"),
+            "category": record.get("category"),
+            "date": date_guess.get("iso") if isinstance(date_guess, dict) else None,
+            "location": record.get("location_guess"),
+        },
+        "parts": parts,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _string_entries(raw: object, field: str, group_label: str) -> list[str]:
+    """Return the non-blank strings of a translation reply's list field, stripped.
+
+    Args:
+        raw: The field's value, verbatim. ``None`` is an empty list.
+        field: The field's name, for the warning about anything dropped.
+        group_label: The group's name, for the same warning.
+
+    Returns:
+        The usable entries, in order.
+    """
+    entries = raw if isinstance(raw, list) else []
+    kept = [text for entry in entries if isinstance(entry, str) and (text := entry.strip())]
+    if len(kept) != len(entries) or (raw is not None and not isinstance(raw, list)):
+        logger.warning(
+            "Group %s: the translation reply's %s held values that are not text; dropped.",
+            group_label,
+            field,
+        )
+    return kept
+
+
+def _is_blank(value: object) -> bool:
+    """Report whether a reply's value is null or text with nothing in it."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _accepted_translations(
+    reply: dict[str, Any], sent: dict[str, str], group_label: str
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Reduce a translation reply to the parts its call sent.
+
+    Args:
+        reply: The parsed reply.
+        sent: The parts the call carried, by label.
+        group_label: The group's name, for the warnings about anything dropped.
+
+    Returns:
+        ``(translations, skipped_parts, unanswered_parts)``, each in payload
+        order and disjoint. The last holds the parts the reply left out or
+        left blank. It is empty when the reply had neither field, or when
+        something was dropped from it, which may have been the missing answer.
+    """
+    raw = reply.get("translations")
+    raw_labels = raw if isinstance(raw, dict) else {}
+    translations = _normalize_transcriptions(raw) or {}
+    skipped = set(_string_entries(reply.get("skipped_parts"), "skipped_parts", group_label))
+    unusable = sorted(
+        {
+            *(
+                str(label)
+                for label, value in raw_labels.items()
+                if label not in translations and not (label in sent and _is_blank(value))
+            ),
+            *(translations.keys() - sent.keys()),
+            *(skipped - sent.keys()),
+        }
+    )
+    malformed = bool(unusable) or (raw is not None and not isinstance(raw, dict))
+    if malformed:
+        logger.warning(
+            "Group %s: the translation reply held entries that are not text for a part it was "
+            "sent; dropped: %s.",
+            group_label,
+            ", ".join(map(repr, unusable)) or "translations",
+        )
+    has_an_answer = isinstance(raw, dict) or isinstance(reply.get("skipped_parts"), list)
+    answered = translations.keys() | skipped
+    return (
+        {label: translations[label] for label in sent if label in translations},
+        [label for label in sent if label in skipped and label not in translations],
+        [label for label in sent if label not in answered]
+        if has_an_answer and not malformed
+        else [],
+    )
+
+
+def _usage_with_extra_calls(usage: dict | None, extra: list[dict]) -> dict[str, Any]:
+    """Add the usage of later calls to a record's own.
+
+    Args:
+        usage: The record's usage so far.
+        extra: The later calls' usages.
+
+    Returns:
+        The combined usage. It carries ``total_cost_usd`` only when ``usage``
+        did, so a cost is never reported that covers only the later calls.
+    """
+    combined = _sum_usages([usage, *extra])
+    costs = [(call or {}).get("total_cost_usd") for call in (usage, *extra)]
+    if costs[0] is not None:
+        combined["total_cost_usd"] = sum(cost for cost in costs if isinstance(cost, (int, float)))
+    return combined
+
+
+def _usage_summary(usage: dict | None) -> dict[str, Any]:
+    """Return the token counts and model an ``ok`` record repeats beside its result.
+
+    Args:
+        usage: The result's ``_usage``, or ``None``.
+
+    Returns:
+        The four fields, each ``None`` when unknown.
+    """
+    return {
+        key: (usage or {}).get(key)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "model")
+    }
+
+
+def translate_record(
+    record: dict[str, Any], session: _ModelSession, *, only_pending: bool = False
+) -> bool:
+    """Translate a record's transcription into ``config.translate_to``, in place.
+
+    Sets ``translations`` (part label to translated text) and ``translation``
+    (languages, notes, skipped and unanswered parts), and adds the calls to
+    ``_usage``. The transcription itself is never touched, and a call that fails
+    costs the record nothing but its translation. ``translations`` is absent
+    when no part got one, and both keys are absent when nothing was transcribed
+    or no call gave a usable answer.
+
+    Args:
+        record: The analysis record, with its transcription final.
+        session: The shared call state; its ``config.translate_to`` must name
+            a language.
+        only_pending: Whether to keep the translation the record holds, which
+            must be into the same language, and send only the parts it has yet
+            to settle.
+
+    Returns:
+        Whether calls were made and none reached the provider.
+    """
+    language = (session.config.translate_to or "").strip()
+    if not only_pending:
+        _clear_translation(record)
+    parts = _translatable_parts(record)
+    pending = _unanswered_parts(parts, record)
+    if not pending:
+        return False
+    if record.get("transcriptions") and _UNATTRIBUTED_LABEL in str(record.get("caption")):
+        logger.warning(
+            "Group %s: the text under %s belongs to no part and is not translated.",
+            session.group_label,
+            _UNATTRIBUTED_LABEL,
+        )
+
+    translations = _normalize_transcriptions(record.get("translations")) or {}
+    skipped = _recorded_strings(record, "skipped_parts")
+    unanswered = _recorded_strings(record, "unanswered_parts")
+    newly_unanswered: list[str] = []
+    notes = _recorded_strings(record, "notes")
+    source_languages = [(record.get("translation") or {}).get("source_language")]
+    usages: list[dict] = []
+    connection_failures: list[bool] = []
+    batches = _batch_parts_by_length(
+        {label: parts[label] for label in pending}, _TRANSLATION_CALL_MAX_CHARS
+    )
+    for batch in batches:
+        reply, usage, connection_failed = _run_text_pass(
+            _TRANSLATION_PASS, session, _build_translation_payload(record, batch, language)
+        )
+        connection_failures.append(connection_failed)
+        if usage is not None:
+            usages.append(usage)
+        if reply is None:
+            continue
+        batch_translations, batch_skipped, batch_unanswered = _accepted_translations(
+            reply, batch, session.group_label
+        )
+        translations.update(batch_translations)
+        skipped.extend(batch_skipped)
+        newly_unanswered.extend(batch_unanswered)
+        notes.extend(_string_entries(reply.get("notes"), "notes", session.group_label))
+        source = reply.get("source_language")
+        if isinstance(source, str) and source.strip():
+            source_languages.append(source.strip())
+
+    if usages:
+        record["_usage"] = _usage_with_extra_calls(record.get("_usage"), usages)
+    unanswered.extend(newly_unanswered)
+    if translations:
+        # In the transcription's order, wherever a retry's answers belong.
+        record["translations"] = {
+            label: translations[label] for label in parts if label in translations
+        }
+    if translations or skipped or unanswered:
+        record["translation"] = {
+            "target_language": language,
+            "source_language": next(filter(None, source_languages), None),
+            "notes": list(dict.fromkeys(notes)),
+            **({"skipped_parts": skipped} if skipped else {}),
+            **({"unanswered_parts": unanswered} if unanswered else {}),
+        }
+    if newly_unanswered:
+        logger.warning(
+            "Group %s: the model returned nothing for %s; it will not be retried automatically.",
+            session.group_label,
+            ", ".join(newly_unanswered),
+        )
+    if still_pending := _unanswered_parts(parts, record):
+        logger.warning(
+            "Group %s: %sno translation came back for %s.",
+            session.group_label,
+            "only partly translated; " if "translation" in record else "",
+            ", ".join(still_pending),
+        )
+    return all(connection_failures)
+
+
+def _run_final_text_passes(record: dict[str, Any], session: _ModelSession) -> None:
+    """Run the opt-in passes that work from a group's finished transcription.
+
+    Called once per group, after consolidation and before anything is written.
+    A pass that revises the transcription belongs here, before the translation,
+    which has to see the final text.
+
+    Args:
+        record: The group's record, updated in place.
+        session: The group's shared call state.
+    """
+    if (session.config.translate_to or "").strip():
+        translate_record(record, session)
+    else:
+        _clear_translation(record)
+
+
 def analyze_photo(
     front_path: str,
     back_path: str | None = None,
@@ -1282,6 +1843,10 @@ def analyze_photo(
             )
             logger.error("%s (%s)", msg, e)
             raise RuntimeError(msg) from e
+
+    _run_final_text_passes(
+        record, _ModelSession(client, provider, model_name, prompt_items, config, front)
+    )
 
     # Optional per-photo sidecar
     json_path = _write_sidecar_document(data, front, config) if write_sidecar else None
@@ -1830,6 +2395,7 @@ def analyze_group_parts(
     group_label = os.path.basename(main_key)
     url_by_path = dict(zip(flat_paths, image_data_urls))
     dump_request_writer = _build_llm_dump_writer(config, main_key, "group")
+    session = _ModelSession(client, provider, model_name, prompt_bundle, config, main_key)
 
     def _analyze_parts_once(
         chunk_parts: list[tuple[str, list[str]]],
@@ -1938,94 +2504,6 @@ def analyze_group_parts(
 
         return call_data, call_record, call_usage, call_model_name
 
-    def _run_consolidation(payload_text: str) -> tuple[dict[str, Any] | None, dict | None]:
-        """Make the group's one text-only consolidation call, parsed tolerantly.
-
-        No images are re-sent: the per-chunk transcriptions are the evidence,
-        and paying for the pixels a second time would buy a pass that is only
-        allowed to reason over the text anyway. Nothing here may fail the
-        group, so every way the reply can be unusable ends in ``None`` and an
-        INFO line rather than an exception -- the chunk results are already a
-        complete answer, just an unreconciled one.
-
-        Args:
-            payload_text: The consolidation input, as JSON.
-
-        Returns:
-            ``(parsed_reply, usage)``. The reply is ``None`` when it was
-            empty or not usable JSON; the usage is whatever the call reported
-            either way, since the call was made and billed regardless.
-        """
-        consolidation_items = list(prompt_bundle) + [
-            {
-                "type": "input_text",
-                "text": utils._read_text(utils._resolve_prompt_file("consolidation.txt", config)),
-            },
-            {"type": "input_text", "text": "CONSOLIDATION INPUT (JSON)\n" + payload_text},
-        ]
-        try:
-            resp = call_model(
-                client,
-                model_name,
-                consolidation_items,
-                [],
-                provider=provider,
-                dump_request=_build_llm_dump_writer(config, main_key, "consolidation"),
-            )
-        except ProviderApiError as exc:
-            # The one failure that must not be allowed to cost anything. By the
-            # time this call is made the group has already spent every chunk
-            # call it was going to spend and holds a complete set of
-            # transcriptions; letting a rate limit, a context-window rejection
-            # or a blip on this last cheap text-only request escape would send
-            # the whole group to the batch loop's failure handler and throw all
-            # of that away. The chunk answers are a complete result, merely an
-            # unreconciled one, so fall back to them exactly as for a reply that
-            # came back unusable.
-            #
-            # A credential or model error that is fatal to the RUN still stops
-            # it: the next group's very first chunk call raises the same thing
-            # before anything has been paid for.
-            logger.warning(
-                "Group %s: the consolidation pass could not be made (%s: %s); the chunk "
-                "answers stand and no work is lost.",
-                group_label,
-                exc.error_type,
-                exc,
-            )
-            return None, None
-        consolidation_usage = utils.extract_usage(resp)
-        raw = extract_output_text(resp, provider=provider)
-        if not raw or not raw.strip():
-            logger.info(
-                "Group %s: the consolidation pass returned nothing; the chunk answers stand.",
-                group_label,
-            )
-            return None, consolidation_usage
-        try:
-            # No retry function: a chunked group has already made several calls
-            # and holds a complete set of transcriptions, so spending another
-            # one to re-ask for a reconciliation is worse value than falling
-            # back to what the chunks said.
-            parsed, _consolidation_raw = utils.parse_with_retry(
-                raw, lambda: "", config=config, source_path=main_key,
-            )
-        except json.JSONDecodeError as exc:
-            logger.info(
-                "Group %s: the consolidation reply was not usable JSON (%s); "
-                "the chunk answers stand.",
-                group_label,
-                exc,
-            )
-            return None, consolidation_usage
-        if not isinstance(parsed, dict):
-            logger.info(
-                "Group %s: the consolidation reply was not a JSON object; the chunk answers stand.",
-                group_label,
-            )
-            return None, consolidation_usage
-        return parsed, consolidation_usage
-
     chunks = chunking.partition_parts(norm_parts, config.max_images_per_call)
     if config.max_images_per_call > 0:
         for idx, chunk in enumerate(chunks):
@@ -2126,10 +2604,12 @@ def analyze_group_parts(
                 ", ".join(repr(label) for label in part_order),
             )
 
-        consolidation, consolidation_usage = _run_consolidation(
+        consolidation, consolidation_usage, _connection_failed = _run_text_pass(
+            _CONSOLIDATION_PASS,
+            session,
             _build_consolidation_payload(
                 norm_parts, merged_transcriptions, chunks, chunk_records, main_key
-            )
+            ),
         )
         usages.append(consolidation_usage)
         record_usage = _sum_usages(usages)
@@ -2383,6 +2863,8 @@ def analyze_group_parts(
                 )
         except Exception as e:
             logger.exception("Failed to insert new keywords: %s", e)
+
+    _run_final_text_passes(record, session)
 
     json_path = _write_sidecar_document(data, main_key, config) if write_sidecar else None
     if json_path:
@@ -2881,7 +3363,7 @@ def _file_write_instructions(
     suppressed = bool(entry.get(utils.HYDRATION_FAILED_KEY))
     if suppressed:
         logger.warning(
-            "%s: -r could not read this file, so no writes are proposed for it.",
+            "%s: ExifTool could not read this file, so no writes are proposed for it.",
             os.path.basename(entry["path"]),
         )
     if not want_diff:
@@ -3200,6 +3682,453 @@ def _manifest_part_key(entry: dict) -> str:
     return "none"
 
 
+@dataclass(frozen=True)
+class _GroupSlots:
+    """Which file of a group fills each part, and what the payload then carries.
+
+    Attributes:
+        multipage_present: Whether the group holds explicit page parts.
+        crops: The group's crops, one entry per path, in rank order.
+        variant_order: The group's versions, in first-seen order.
+        orphan_crops: Crops standing in for an original the group does not list.
+        displaced_slots: ``"<version>:<slot key>"`` to the files that lost it.
+        variant_parts: The file holding each slot, by version and slot key.
+        slot_winners: The entries that hold a slot.
+        relabelled_versions: The versions whose untagged slot became Page 1.
+        carried_as: The one ``(version, slot key)`` address each path kept.
+    """
+
+    multipage_present: bool
+    crops: list[dict]
+    variant_order: list[str | None]
+    orphan_crops: set[str]
+    displaced_slots: dict[str, list[str]]
+    variant_parts: dict[str | None, dict[str, str]]
+    slot_winners: list[dict]
+    relabelled_versions: frozenset[str | None]
+    carried_as: dict[str, tuple[str | None, str]]
+
+    @property
+    def page_numbers(self) -> list[int]:
+        """The page numbers the payload carries, ascending."""
+        return sorted(
+            {
+                int(key.partition(":")[2])
+                for parts in self.variant_parts.values()
+                for key in parts
+                if key.startswith("page:")
+            }
+        )
+
+    @property
+    def filled_paths(self) -> set[str]:
+        """Every file that holds a slot, which is every file a call carries."""
+        return {path for parts in self.variant_parts.values() for path in parts.values()}
+
+    def part_label(self, entry: dict) -> str:
+        """The part label ``entry`` resolves to; see :func:`resolve_part_label`."""
+        return resolve_part_label(
+            entry,
+            multipage_present=self.multipage_present,
+            relabelled_versions=self.relabelled_versions,
+        )
+
+
+def _assign_group_slots(group: list[dict], stem: str, *, log: bool = True) -> _GroupSlots:
+    """Decide which file of a group stands for each part.
+
+    The result does not depend on the order of ``group`` except where a field
+    of :class:`_GroupSlots` says so.
+
+    Args:
+        group: The group's entries, from :func:`_resolve_manifest_entry`.
+        stem: The group's key, for the log lines.
+        log: Whether to report each file that yields its slot. Off for a
+            caller reconstructing a group an earlier run already reported on.
+
+    Returns:
+        The group's slot assignment.
+    """
+    multipage_present = any(it["part_kind"] == "page" for it in group)
+    # Rank order, not arrival order, so the warnings below and the
+    # recorded crop map read the same whatever order the manifest used,
+    # and one entry per resolved path so a manifest that lists the same
+    # crop twice is not described twice as standing in for the object.
+    crops_by_path: dict[str, dict] = {}
+    for it in sorted((c for c in group if c["is_crop"]), key=_slot_rank_key):
+        crops_by_path.setdefault(it["path"], it)
+    crops = list(crops_by_path.values())
+
+    variant_order: list[str | None] = []
+    slot_candidates: dict[tuple[str | None, str], list[dict]] = {}
+    for it in group:
+        ver = it["version"]
+        if ver not in variant_order:
+            variant_order.append(ver)
+        slot_candidates.setdefault((ver, _manifest_part_key(it)), []).append(it)
+
+    # A crop is a supporting view of its parent, so it yields the slot
+    # whenever the parent is listed -- matching folder mode. That has to
+    # be decided per slot rather than per group: a group holding a
+    # cropped front and an uncropped back has an uncropped file in it,
+    # yet dropping the crop would leave the group with no front at all.
+    orphan_crops: set[str] = set()
+    for address, claimants in slot_candidates.items():
+        uncropped = [c for c in claimants if not c["is_crop"]]
+        if uncropped:
+            slot_candidates[address] = uncropped
+        else:
+            orphan_crops.update(c["path"] for c in claimants)
+
+    # Every file that lost a claim on the payload, addressed by the slot
+    # it lost, whichever of the three rules below took it. This is what
+    # the record discloses under ``all_variant_files.displaced``, and the
+    # three rules fill in one map so that two collisions of the same kind
+    # cannot be accounted for differently.
+    displaced_slots: dict[str, list[str]] = {}
+
+    # One winner per (version, part) address, chosen by rank rather than
+    # by arrival, so the file sent to the model is the same one in every
+    # permutation of the manifest.
+    variant_parts: dict[str | None, dict[str, str]] = {}
+    slot_winners: list[dict] = []
+    for (ver, part_key), claimants in slot_candidates.items():
+        ranked = sorted(claimants, key=_slot_rank_key)
+        winner = ranked[0]
+        # A manifest listing one path twice repeats a file rather than
+        # contesting a slot, so address the claimants by resolved path:
+        # an exact duplicate is not a collision and must not be reported
+        # as one.
+        losers: dict[str, dict] = {}
+        for claimant in ranked[1:]:
+            if claimant["path"] != winner["path"]:
+                losers.setdefault(claimant["path"], claimant)
+        if losers:
+            # The commonest shape here is a TIFF master beside its JPEG
+            # derivative: same stem, same slot, one analysis fanned out
+            # over both. Sending one of them is the saving, so the loser
+            # is disclosed rather than sent -- and disclosed the same way
+            # the two rules below disclose theirs.
+            displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).extend(losers)
+            if log:
+                logger.warning(
+                    "Group '%s': %d file(s) claim the same %s slot; analyzing %s "
+                    "and recording the rest: %s",
+                    stem,
+                    len(losers) + 1,
+                    part_key,
+                    winner["path"],
+                    ", ".join(os.path.basename(c["path"]) for c in losers.values()),
+                )
+        variant_parts.setdefault(ver, {})[part_key] = winner["path"]
+        slot_winners.append(winner)
+
+    relabelled_versions: set[str | None] = set()
+    if multipage_present:
+        # Guardrail: only treat an untagged file as Page 1 when the overall
+        # base_id has explicit -pageN entries, so single unrelated photos
+        # don't accidentally become page docs.
+        for ver, parts in variant_parts.items():
+            if "page:1" not in parts and "none" in parts:
+                parts["page:1"] = parts.pop("none")
+                relabelled_versions.add(ver)
+
+    # Invariant: a listed file is never dropped from the payload in
+    # silence. An untagged file reaches the model through the front side
+    # of its variant -- as Page 1 in a multipage group, as the front
+    # otherwise -- and that role holds exactly one file. When something
+    # more specific already holds it, the untagged file has no part to
+    # travel in, so say so and record it rather than letting a later
+    # assignment overwrite the earlier one and lose it without a word.
+    unseated_fronts: set[str] = set()
+    for ver, parts in variant_parts.items():
+        untagged = parts.get("none")
+        if untagged is None:
+            continue
+        holder = parts.get("page:1" if multipage_present else "front")
+        if holder is None:
+            continue
+        parts.pop("none")
+        unseated_fronts.add(untagged)
+        displaced_slots.setdefault(f"{ver or ''}:none", []).append(untagged)
+        if log:
+            logger.warning(
+                "Group '%s': %s and %s both claim the front side of variant "
+                "%s; analyzing %s and recording %s without sending it.",
+                stem,
+                untagged,
+                holder,
+                ver or "(unversioned)",
+                holder,
+                os.path.basename(untagged),
+            )
+    if unseated_fronts:
+        # Only what this rule unseated, not the whole of
+        # ``displaced_slots``: a slot-collision loser never entered
+        # ``slot_winners``, and a path that lost one address may still
+        # hold another, so filtering on every displaced path would strike
+        # a file the payload does carry off the candidate list.
+        slot_winners = [w for w in slot_winners if w["path"] not in unseated_fronts]
+
+    # Invariant: one path is never sent under two labels. A manifest
+    # listing the same file twice under contradicting flags wins it two
+    # addresses, and the group payload would then upload, bill and
+    # describe it once per address. Keep its best claim -- it stays a
+    # candidate for the primary, since it is still sent -- and disclose
+    # the rest.
+    # The full ``(version, part_key)`` ADDRESS, not just the slot: a
+    # manifest can repeat one path under different explicit versions as
+    # readily as under different roles, and the caption path resolves
+    # attribution by looking the address up in ``variant_parts``. Half
+    # an address sends it to the losing entry's own version, where the
+    # slot is no longer held, so the file falls back and then overwrites
+    # the correctly attributed record for the same path.
+    carried_as: dict[str, tuple[str | None, str]] = {}
+    for ver, part_key in sorted(
+        (
+            (ver, part_key)
+            for ver, parts in variant_parts.items()
+            for part_key in parts
+        ),
+        key=lambda address: _slot_address_rank(*address),
+    ):
+        path = variant_parts[ver][part_key]
+        if path not in carried_as:
+            carried_as[path] = (ver, part_key)
+            continue
+        del variant_parts[ver][part_key]
+        displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).append(path)
+        kept_slot = carried_as[path][1]
+        if log:
+            logger.warning(
+                "Group '%s': %s claims the %s slot as well as the %s slot; "
+                "sending it once, as %s.",
+                stem,
+                path,
+                part_key,
+                kept_slot,
+                kept_slot,
+            )
+    return _GroupSlots(
+        multipage_present=multipage_present,
+        crops=crops,
+        variant_order=variant_order,
+        orphan_crops=orphan_crops,
+        displaced_slots=displaced_slots,
+        variant_parts=variant_parts,
+        slot_winners=slot_winners,
+        relabelled_versions=frozenset(relabelled_versions),
+        carried_as=carried_as,
+    )
+
+
+@dataclass(frozen=True)
+class _GroupSidecars:
+    """Where one group's markdown sidecars go (document-mode contract, section 8).
+
+    Attributes:
+        stem: The group's key.
+        slots: The group's slot assignment.
+        owners: Sidecar destination to the one file of the group that writes it.
+        group_files: Every file's basename, in rank order.
+    """
+
+    stem: str
+    slots: _GroupSlots
+    owners: dict[str, str]
+    group_files: tuple[str, ...]
+
+    @classmethod
+    def plan(cls, group: list[dict], stem: str, slots: _GroupSlots) -> "_GroupSidecars":
+        """Settle which file owns each destination.
+
+        Decided by rank rather than by the order the group happens to be
+        listed in. Two members whose names differ only by extension -- a TIFF
+        master beside its JPEG derivative, the commonest shape there is --
+        resolve to one ``<stem>.md``, and one of them has to yield. Rank is the
+        same order that already chose which of the two the model saw, so the
+        sidecar belongs to the file that was analyzed.
+
+        Args:
+            group: The group's entries.
+            stem: The group's key.
+            slots: The group's slot assignment.
+
+        Returns:
+            The group's sidecar placement.
+        """
+        ranked_group = sorted(group, key=_slot_rank_key)
+        owners: dict[str, str] = {}
+        for entry in ranked_group:
+            destination = doc_sidecar.sidecar_destination(entry)
+            if destination is not None:
+                owners.setdefault(destination, entry["path"])
+        return cls(
+            stem, slots, owners, tuple(os.path.basename(entry["path"]) for entry in ranked_group)
+        )
+
+    def write(
+        self, merged: dict[str, Any], entry: dict, cfg: utils.Config, written: dict[str, str]
+    ) -> None:
+        """Write one file's sidecar if ``cfg.sidecar_md`` asks for it.
+
+        A crop never gets one (D9): it is a supporting view of its parent and
+        its sidecar would duplicate the parent's. A file is never overwritten
+        in silence either. Within the group, rank settled the owner of each
+        destination. Across groups there is no rank to appeal to -- under
+        ``--group-by none`` each file is its own group -- so the first writer
+        of a destination in the run keeps it.
+
+        Args:
+            merged: The file's merged record.
+            entry: The file's grouping entry.
+            cfg: The run configuration.
+            written: Destination to the file that wrote it, for the whole run;
+                updated in place.
+        """
+        # ``isinstance`` before the membership test, and not for tidiness:
+        # ``category`` is model-written, and a reply of ``["Document"]`` is
+        # valid JSON that reaches here as an unhashable list, where ``in`` on a
+        # frozenset raises TypeError and would fail the whole paid-for group.
+        category = merged.get("category")
+        wanted = cfg.sidecar_md == utils.SIDECAR_MD_ALL or (
+            cfg.sidecar_md == utils.SIDECAR_MD_AUTO
+            and isinstance(category, str)
+            and category in utils.SIDECAR_AUTO_CATEGORIES
+        )
+        destination = doc_sidecar.sidecar_destination(entry)
+        if destination is None or entry["is_crop"] or not wanted:
+            return
+        path = entry["path"]
+        owner = self.owners.get(destination, path)
+        contender = written.get(destination)
+        if owner != path or contender is not None:
+            logger.warning(
+                "Group '%s': %s and %s share one sidecar destination (%s); "
+                "writing %s's and skipping %s's.",
+                self.stem,
+                os.path.basename(contender or owner),
+                os.path.basename(path),
+                os.path.basename(destination),
+                os.path.basename(contender or owner),
+                os.path.basename(path),
+            )
+            return
+        written[destination] = path
+        context = doc_sidecar.SidecarContext(
+            group_id=self.stem,
+            part_label=self.slots.part_label(entry),
+            group_files=self.group_files,
+            page_count=(
+                len(self.slots.page_numbers) if self.slots.multipage_present else None
+            ),
+            page_number=entry["page_num"] if entry["part_kind"] == "page" else None,
+        )
+        if doc_sidecar.write_markdown_sidecar(merged, entry, context, cfg):
+            logger.info("Markdown sidecar written for %s.", os.path.basename(path))
+
+
+def _sent_part_label(
+    entry: dict, slots: _GroupSlots, analyzed_paths: set[str]
+) -> str | None:
+    """Return the label an entry's slot was sent to the model under.
+
+    Args:
+        entry: A manifest grouping entry.
+        slots: The group's slot assignment.
+        analyzed_paths: The files the payload carried.
+
+    Returns:
+        The part label, or ``None`` when no file in the slot was sent.
+    """
+    # Attribution follows the SLOT this file contends for, not
+    # whether this particular path was the one sent. The two
+    # differ for every file that yields its slot to a better
+    # claimant and is still recorded:
+    #
+    # - a crop yields to the uncropped original and a displaced
+    #   TIFF yields to its JPEG, but each is a view of the same
+    #   physical page as the file that won, so that page's
+    #   transcription is theirs too. Asking whether the path
+    #   itself travelled would hand a crop of page 1 the whole
+    #   document instead of page 1.
+    # - an untagged scan unseated by a real ``-front`` is NOT a
+    #   view of the front; it merely resolves to the same label.
+    #   Its slot is popped from ``variant_parts`` when it is
+    #   unseated, so the lookup below finds no winner and it
+    #   falls back, which is the whole point of the check.
+    slot_key = _manifest_part_key(entry)
+    if slot_key == "none" and entry["version"] in slots.relabelled_versions:
+        slot_key = "page:1"
+    # ``carried_as`` first, because a manifest may list one path
+    # twice under contradicting roles -- once as its filename's
+    # page, once flagged a back. Only one of those addresses
+    # survives arbitration, and the losing ENTRY still reaches
+    # this loop; resolving it through its own discarded slot
+    # finds no winner, falls back, and then overwrites the
+    # correctly attributed record for that same path, because
+    # both entries emit under one key. The path travelled under
+    # exactly one label, so that is the one to attribute it by.
+    slot_version, slot_key = slots.carried_as.get(
+        entry["path"], (entry["version"], slot_key)
+    )
+    # The label comes from the RETAINED address too, not from
+    # the entry: taking the address's winner while keeping the
+    # losing entry's label would look up a transcription
+    # belonging to the address that was discarded. So would
+    # keeping the entry's own version, which is a second way for
+    # one manifest to name the same path twice.
+    slot_winner = slots.variant_parts.get(slot_version, {}).get(slot_key)
+    return part_label_for_slot(slot_key) if slot_winner in analyzed_paths else None
+
+
+def _file_translation(
+    part_label: str | None,
+    translations: dict[str, str],
+    transcriptions: dict[str, str],
+    lone_image: bool,
+) -> str | None:
+    """Return the translation of the text on one file's own part.
+
+    Args:
+        part_label: The label the file's slot was sent under, or ``None``.
+        translations: The group's translations by part label.
+        transcriptions: The group's transcriptions by part label. Empty when
+            the text is only a whole caption, whose one translation is every
+            file's.
+        lone_image: Whether the payload was one image. It is sent as the front
+            whatever side it is, so a back scanned alone is filed under
+            "Front" and takes the only translation there is.
+
+    Returns:
+        The translation, or ``None`` when the file's part has none.
+    """
+    sole = next(iter(translations.values())) if len(translations) == 1 else None
+    if not transcriptions:
+        return sole
+    if part_label is None:
+        return None
+    return translations.get(part_label, sole if lone_image else None)
+
+
+def _warn_if_too_long_for_comment(path: str, translation: str | None) -> None:
+    """Say that a file's UserComment goes without its translation.
+
+    Args:
+        path: The file.
+        translation: The translation of the file's own part, or ``None``.
+    """
+    if translation is not None and len(translation) > MAX_COMMENT_TRANSLATION_CHARS:
+        logger.warning(
+            "%s: its translation is %d characters, over the %d a file's comment can safely "
+            "hold, so it is left out of EXIF:UserComment. The translation stays in the "
+            "results record and in the Markdown sidecar, when one is written.",
+            os.path.basename(path),
+            len(translation),
+            MAX_COMMENT_TRANSLATION_CHARS,
+        )
+
+
 def resolve_part_label(
     entry: dict,
     *,
@@ -3397,8 +4326,12 @@ def process_manifest_stream(
             listening, which is the default.
 
     Returns:
-        ``{"results": {path: record}, "errors": {path: payload}, "groups_failed":
-        int, "files_unsent": int, "items_recorded": int, "cancelled": bool}``.
+        ``{"results": {path: record}, "errors": {path: payload}, "files": {path:
+        placement}, "groups_failed": int, "files_unsent": int,
+        "items_recorded": int, "cancelled": bool}``. ``files`` holds, for each
+        entry of ``results``, its ``group`` and what the manifest said about the
+        file itself: ``id``, ``source_path``, ``sidecar_path`` and
+        ``write: false``, each only when set.
         ``items_recorded`` counts the ``ok`` records, one per manifest item, so
         it exceeds ``len(results)`` when items share a path (Lightroom virtual
         copies of one file). ``results``/``errors``
@@ -3473,6 +4406,7 @@ def process_manifest_stream(
 
     results: dict[str, dict] = {}
     errors: dict[str, dict] = {}
+    files: dict[str, dict] = {}
     run_id = changeset_run_id or (make_run_id() if changeset_writer else None)
 
     items_recorded = 0
@@ -3517,6 +4451,7 @@ def process_manifest_stream(
             return {
                 "results": results,
                 "errors": errors,
+                "files": files,
                 "groups_failed": failed_groups,
                 "files_unsent": len(unsent_paths),
                 "items_recorded": items_recorded,
@@ -3552,163 +4487,13 @@ def process_manifest_stream(
         # the consumer may have acted on.
         emitted_ok: set[str] = set()
         try:
-            multipage_present = any(it["part_kind"] == "page" for it in group)
-            # Rank order, not arrival order, so the warnings below and the
-            # recorded crop map read the same whatever order the manifest used,
-            # and one entry per resolved path so a manifest that lists the same
-            # crop twice is not described twice as standing in for the object.
-            crops_by_path: dict[str, dict] = {}
-            for it in sorted((c for c in group if c["is_crop"]), key=_slot_rank_key):
-                crops_by_path.setdefault(it["path"], it)
-            crops = list(crops_by_path.values())
-
-            variant_order: list[str | None] = []
-            slot_candidates: dict[tuple[str | None, str], list[dict]] = {}
-            for it in group:
-                ver = it["version"]
-                if ver not in variant_order:
-                    variant_order.append(ver)
-                slot_candidates.setdefault((ver, _manifest_part_key(it)), []).append(it)
-
-            # A crop is a supporting view of its parent, so it yields the slot
-            # whenever the parent is listed -- matching folder mode. That has to
-            # be decided per slot rather than per group: a group holding a
-            # cropped front and an uncropped back has an uncropped file in it,
-            # yet dropping the crop would leave the group with no front at all.
-            orphan_crops: set[str] = set()
-            for address, claimants in slot_candidates.items():
-                uncropped = [c for c in claimants if not c["is_crop"]]
-                if uncropped:
-                    slot_candidates[address] = uncropped
-                else:
-                    orphan_crops.update(c["path"] for c in claimants)
-
-            # Every file that lost a claim on the payload, addressed by the slot
-            # it lost, whichever of the three rules below took it. This is what
-            # the record discloses under ``all_variant_files.displaced``, and the
-            # three rules fill in one map so that two collisions of the same kind
-            # cannot be accounted for differently.
-            displaced_slots: dict[str, list[str]] = {}
-
-            # One winner per (version, part) address, chosen by rank rather than
-            # by arrival, so the file sent to the model is the same one in every
-            # permutation of the manifest.
-            variant_parts: dict[str | None, dict[str, str]] = {}
-            slot_winners: list[dict] = []
-            for (ver, part_key), claimants in slot_candidates.items():
-                ranked = sorted(claimants, key=_slot_rank_key)
-                winner = ranked[0]
-                # A manifest listing one path twice repeats a file rather than
-                # contesting a slot, so address the claimants by resolved path:
-                # an exact duplicate is not a collision and must not be reported
-                # as one.
-                losers: dict[str, dict] = {}
-                for claimant in ranked[1:]:
-                    if claimant["path"] != winner["path"]:
-                        losers.setdefault(claimant["path"], claimant)
-                if losers:
-                    # The commonest shape here is a TIFF master beside its JPEG
-                    # derivative: same stem, same slot, one analysis fanned out
-                    # over both. Sending one of them is the saving, so the loser
-                    # is disclosed rather than sent -- and disclosed the same way
-                    # the two rules below disclose theirs.
-                    displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).extend(losers)
-                    logger.warning(
-                        "Group '%s': %d file(s) claim the same %s slot; analyzing %s "
-                        "and recording the rest: %s",
-                        stem,
-                        len(losers) + 1,
-                        part_key,
-                        winner["path"],
-                        ", ".join(os.path.basename(c["path"]) for c in losers.values()),
-                    )
-                variant_parts.setdefault(ver, {})[part_key] = winner["path"]
-                slot_winners.append(winner)
-
-            relabelled_versions: set[str | None] = set()
-            if multipage_present:
-                # Guardrail: only treat an untagged file as Page 1 when the overall
-                # base_id has explicit -pageN entries, so single unrelated photos
-                # don't accidentally become page docs.
-                for ver, parts in variant_parts.items():
-                    if "page:1" not in parts and "none" in parts:
-                        parts["page:1"] = parts.pop("none")
-                        relabelled_versions.add(ver)
-
-            # Invariant: a listed file is never dropped from the payload in
-            # silence. An untagged file reaches the model through the front side
-            # of its variant -- as Page 1 in a multipage group, as the front
-            # otherwise -- and that role holds exactly one file. When something
-            # more specific already holds it, the untagged file has no part to
-            # travel in, so say so and record it rather than letting a later
-            # assignment overwrite the earlier one and lose it without a word.
-            unseated_fronts: set[str] = set()
-            for ver, parts in variant_parts.items():
-                untagged = parts.get("none")
-                if untagged is None:
-                    continue
-                holder = parts.get("page:1" if multipage_present else "front")
-                if holder is None:
-                    continue
-                parts.pop("none")
-                unseated_fronts.add(untagged)
-                displaced_slots.setdefault(f"{ver or ''}:none", []).append(untagged)
-                logger.warning(
-                    "Group '%s': %s and %s both claim the front side of variant "
-                    "%s; analyzing %s and recording %s without sending it.",
-                    stem,
-                    untagged,
-                    holder,
-                    ver or "(unversioned)",
-                    holder,
-                    os.path.basename(untagged),
-                )
-            if unseated_fronts:
-                # Only what this rule unseated, not the whole of
-                # ``displaced_slots``: a slot-collision loser never entered
-                # ``slot_winners``, and a path that lost one address may still
-                # hold another, so filtering on every displaced path would strike
-                # a file the payload does carry off the candidate list.
-                slot_winners = [w for w in slot_winners if w["path"] not in unseated_fronts]
-
-            # Invariant: one path is never sent under two labels. A manifest
-            # listing the same file twice under contradicting flags wins it two
-            # addresses, and the group payload would then upload, bill and
-            # describe it once per address. Keep its best claim -- it stays a
-            # candidate for the primary, since it is still sent -- and disclose
-            # the rest.
-            # The full ``(version, part_key)`` ADDRESS, not just the slot: a
-            # manifest can repeat one path under different explicit versions as
-            # readily as under different roles, and the caption path resolves
-            # attribution by looking the address up in ``variant_parts``. Half
-            # an address sends it to the losing entry's own version, where the
-            # slot is no longer held, so the file falls back and then overwrites
-            # the correctly attributed record for the same path.
-            carried_as: dict[str, tuple[str | None, str]] = {}
-            for ver, part_key in sorted(
-                (
-                    (ver, part_key)
-                    for ver, parts in variant_parts.items()
-                    for part_key in parts
-                ),
-                key=lambda address: _slot_address_rank(*address),
-            ):
-                path = variant_parts[ver][part_key]
-                if path not in carried_as:
-                    carried_as[path] = (ver, part_key)
-                    continue
-                del variant_parts[ver][part_key]
-                displaced_slots.setdefault(f"{ver or ''}:{part_key}", []).append(path)
-                kept_slot = carried_as[path][1]
-                logger.warning(
-                    "Group '%s': %s claims the %s slot as well as the %s slot; "
-                    "sending it once, as %s.",
-                    stem,
-                    path,
-                    part_key,
-                    kept_slot,
-                    kept_slot,
-                )
+            slots = _assign_group_slots(group, stem)
+            multipage_present = slots.multipage_present
+            crops = slots.crops
+            displaced_slots = slots.displaced_slots
+            variant_parts = slots.variant_parts
+            relabelled_versions = slots.relabelled_versions
+            page_nums_all = slots.page_numbers
 
             variant_pairs: dict[str | None, dict[str, str]] = {}
             for ver, parts in variant_parts.items():
@@ -3721,22 +4506,11 @@ def process_manifest_stream(
                 if multipage_present and parts.get("page:1"):
                     variant_pairs.setdefault(ver, {})["front"] = parts["page:1"]
 
-            order_index = {v: i for i, v in enumerate(variant_order)}
+            order_index = {v: i for i, v in enumerate(slots.variant_order)}
             variant_list_sorted = sorted(
-                variant_order,
+                slots.variant_order,
                 key=lambda v: (v is None, v or "", order_index.get(v, 0)),
             )
-            page_nums_all: list[int] = []
-            if multipage_present:
-                page_set: set[int] = set()
-                for parts in variant_parts.values():
-                    for key in parts.keys():
-                        if key.startswith("page:"):
-                            try:
-                                page_set.add(int(key.split(":", 1)[1]))
-                            except (ValueError, TypeError):
-                                continue
-                page_nums_all = sorted(page_set)
 
             def _slot_paths(key: str) -> list[str]:
                 """Every variant's file in the ``key`` slot, once each, in variant order."""
@@ -3776,7 +4550,7 @@ def process_manifest_stream(
             # of a payload it is not in.
             candidates: list[dict] = []
             seen_candidate_paths: set[str] = set()
-            for entry in sorted(slot_winners, key=_slot_rank_key):
+            for entry in sorted(slots.slot_winners, key=_slot_rank_key):
                 if entry["path"] not in seen_candidate_paths:
                     seen_candidate_paths.add(entry["path"])
                     candidates.append(entry)
@@ -3886,7 +4660,7 @@ def process_manifest_stream(
             for it in crops:
                 if (
                     group_by != utils.GROUP_BY_NONE
-                    and it["path"] in orphan_crops
+                    and it["path"] in slots.orphan_crops
                     and it["path"] in analyzed_paths
                 ):
                     # Nothing uncropped claimed this slot, so the crop is all
@@ -4126,20 +4900,6 @@ def process_manifest_stream(
             if best_date:
                 canonical["date_guess"] = best_date
 
-            # relabelled_versions-as-frozenset, hoisted out of the sidecar gate
-            # further down: resolve_part_label needs it to map a file to its
-            # part label, and the per-file caption build below calls
-            # resolve_part_label too -- on the default path, where sidecars are
-            # off. Left inside that gate it would silently stay the empty
-            # frozenset whenever sidecars are off, and the untagged file that
-            # became Page 1 would resolve to the wrong label, which is now a
-            # wrong caption on the commonest run there is. The mutable
-            # ``relabelled_versions`` it freezes is already computed
-            # unconditionally above (the crop map needs it); only the freeze was
-            # gated, so hoisting it costs an ordinary run one frozenset() call,
-            # not the sidecar-only work. Do not move this back inside the gate.
-            relabelled_versions_frozen: frozenset[str | None] = frozenset(relabelled_versions)
-
             # === Rule 2: one caption block per object, written to every file ===
             #
             # Still built for every group, including a document, where it is
@@ -4361,6 +5121,9 @@ def process_manifest_stream(
             group_transcriptions = canonical.get("transcriptions")
             if not isinstance(group_transcriptions, dict):
                 group_transcriptions = {}
+            sent_labels = [
+                _sent_part_label(entry, slots, analyzed_paths) for entry in group
+            ]
             # One (caption, scope) per entry of ``group``, positionally, so the
             # emit loop can zip it beside ``own_metadata`` rather than key it by
             # a path a manifest may list twice.
@@ -4384,51 +5147,9 @@ def process_manifest_stream(
                 # ``analyzed_paths`` is the set the payload actually carried,
                 # so it is the question worth asking.
                 attributed: list[str] = []
-                for entry in group:
-                    # Attribution follows the SLOT this file contends for, not
-                    # whether this particular path was the one sent. The two
-                    # differ for every file that yields its slot to a better
-                    # claimant and is still recorded:
-                    #
-                    # - a crop yields to the uncropped original and a displaced
-                    #   TIFF yields to its JPEG, but each is a view of the same
-                    #   physical page as the file that won, so that page's
-                    #   transcription is theirs too. Asking whether the path
-                    #   itself travelled would hand a crop of page 1 the whole
-                    #   document instead of page 1.
-                    # - an untagged scan unseated by a real ``-front`` is NOT a
-                    #   view of the front; it merely resolves to the same label.
-                    #   Its slot is popped from ``variant_parts`` when it is
-                    #   unseated, so the lookup below finds no winner and it
-                    #   falls back, which is the whole point of the check.
-                    slot_key = _manifest_part_key(entry)
-                    if slot_key == "none" and entry["version"] in relabelled_versions_frozen:
-                        slot_key = "page:1"
-                    # ``carried_as`` first, because a manifest may list one path
-                    # twice under contradicting roles -- once as its filename's
-                    # page, once flagged a back. Only one of those addresses
-                    # survives arbitration, and the losing ENTRY still reaches
-                    # this loop; resolving it through its own discarded slot
-                    # finds no winner, falls back, and then overwrites the
-                    # correctly attributed record for that same path, because
-                    # both entries emit under one key. The path travelled under
-                    # exactly one label, so that is the one to attribute it by.
-                    slot_version, slot_key = carried_as.get(
-                        entry["path"], (entry["version"], slot_key)
-                    )
-                    # The label comes from the RETAINED address too, not from
-                    # the entry: taking the address's winner while keeping the
-                    # losing entry's label would look up a transcription
-                    # belonging to the address that was discarded. So would
-                    # keeping the entry's own version, which is a second way for
-                    # one manifest to name the same path twice.
-                    part_label = part_label_for_slot(slot_key)
-                    part_value = group_transcriptions.get(part_label)
-                    part_text = part_value.strip() if isinstance(part_value, str) else ""
-                    slot_winner = variant_parts.get(slot_version, {}).get(slot_key)
-                    attributed.append(
-                        part_text if slot_winner in analyzed_paths else ""
-                    )
+                for part_label in sent_labels:
+                    part_value = group_transcriptions.get(part_label) if part_label else None
+                    attributed.append(part_value.strip() if isinstance(part_value, str) else "")
 
                 # The block a file with no transcription of its own falls back
                 # to, built from the stored captions of the files that ALSO
@@ -4494,6 +5215,12 @@ def process_manifest_stream(
                         len(group),
                         ", ".join(kept_group_block),
                     )
+
+            # The model's own ``translations`` key means nothing on a run that did
+            # not ask for a translation, so the flag decides, not the record.
+            group_translations: dict[str, str] = (
+                (canonical.get("translations") or {}) if cfg.translate_to else {}
+            )
 
             def _tok(u: dict | None, key: str) -> int:
                 return int(u.get(key)) if (u and isinstance(u.get(key), int)) else 0
@@ -4596,33 +5323,11 @@ def process_manifest_stream(
                 marker for marker in map(_item_part_marker, group) if marker
             )
 
-            # Document-mode sidecar placement facts (contract section 8),
-            # computed once per group rather than once per file below: both are
-            # static across every file the loop emits, and skipped outright
-            # when the flag is off so an ordinary run pays nothing for a
-            # feature it never asked for.
-            sidecar_group_files: tuple[str, ...] = ()
-            sidecar_page_count: int | None = None
-            # Which file owns each sidecar destination, decided by rank rather
-            # than by the order the group happens to be listed in. Two members
-            # whose names differ only by extension -- a TIFF master beside its
-            # JPEG derivative, which the slot-collision rule above calls the
-            # commonest shape there is -- resolve to one ``<stem>.md``, and one
-            # of them has to yield. Rank is the same order that already chose
-            # which of the two the model saw, so the sidecar ends up belonging
-            # to the file that was actually analyzed, and a folder listed in a
-            # different order still produces the same result.
-            sidecar_owner: dict[str, str] = {}
-            if cfg.sidecar_md != utils.SIDECAR_MD_OFF:
-                ranked_group = sorted(group, key=_slot_rank_key)
-                for ranked_entry in ranked_group:
-                    ranked_destination = doc_sidecar.sidecar_destination(ranked_entry)
-                    if ranked_destination is not None:
-                        sidecar_owner.setdefault(ranked_destination, ranked_entry["path"])
-                sidecar_group_files = tuple(
-                    os.path.basename(g["path"]) for g in ranked_group
-                )
-                sidecar_page_count = len(page_nums_all) if multipage_present else None
+            sidecars = (
+                _GroupSidecars.plan(group, stem, slots)
+                if cfg.sidecar_md != utils.SIDECAR_MD_OFF
+                else None
+            )
 
             # Date markers describe one file's date. A file carrying its own
             # keeps exactly those; a file with none takes a sibling's only as
@@ -4644,18 +5349,11 @@ def process_manifest_stream(
             # file that became page 1 shares that slot with a "-page1" rescan,
             # while one displaced by an explicit page 1 keeps its own. Date
             # markers follow the print rule within a page.
-            def _page_slot(entry: dict) -> str:
-                return resolve_part_label(
-                    entry,
-                    multipage_present=multipage_present,
-                    relabelled_versions=relabelled_versions_frozen,
-                )
-
             page_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
             if multipage_present:
                 by_slot: dict[str, list[tuple[dict, dict]]] = {}
                 for entry, entry_meta in zip(group, own_metadata):
-                    by_slot.setdefault(_page_slot(entry), []).append((entry, entry_meta))
+                    by_slot.setdefault(slots.part_label(entry), []).append((entry, entry_meta))
                 for slot, members in by_slot.items():
                     slot_combined = utils.combine_group_metadata([e for e, _ in members])
                     slot_signed_off = {
@@ -4671,8 +5369,8 @@ def process_manifest_stream(
                     )
 
             # emit per-file (merged with per-file metadata)
-            for it, own_meta, (file_caption, caption_scope) in zip(
-                group, own_metadata, captions_for_files
+            for it, own_meta, (file_caption, caption_scope), sent_label in zip(
+                group, own_metadata, captions_for_files, sent_labels
             ):
                 # Read before the merge below, which is the last moment the two
                 # are distinguishable: a marker this file already carried is the
@@ -4683,7 +5381,7 @@ def process_manifest_stream(
                 )
                 own_marked = any(map(utils.is_date_marker, _own_keywords(own_meta)))
                 if multipage_present:
-                    slot_signed, slot_unmarked = page_meta[_page_slot(it)]
+                    slot_signed, slot_unmarked = page_meta[slots.part_label(it)]
                     fallback = slot_unmarked if own_marked else slot_signed
                 else:
                     fallback = group_meta_unmarked if own_marked else group_meta_signed_off
@@ -4741,76 +5439,27 @@ def process_manifest_stream(
                 )
                 merged["all_variant_files"] = canonical["all_variant_files"]
 
-                # Document-mode sidecar (contract sections 7-8): the gate is
-                # exactly the contract's, and a crop is excluded either way
-                # (D9) -- it is a supporting view of its parent and its
-                # sidecar would duplicate the parent's byte for byte.
-                # ``isinstance`` before the membership test, and not for tidiness:
-                # ``category`` is model-written, and a reply of ``["Document"]``
-                # is valid JSON that reaches here as an unhashable list, where
-                # ``in`` on a frozenset raises TypeError. This gate runs after
-                # the analysis is paid for and inside the per-group try, so that
-                # would fail the entire group over a sidecar it could simply
-                # have declined to write.
-                merged_category = merged.get("category")
-                destination = doc_sidecar.sidecar_destination(it)
-                if destination is not None and not it["is_crop"] and (
-                    cfg.sidecar_md == utils.SIDECAR_MD_ALL
-                    or (
-                        cfg.sidecar_md == utils.SIDECAR_MD_AUTO
-                        and isinstance(merged_category, str)
-                        and merged_category in utils.SIDECAR_AUTO_CATEGORIES
-                    )
-                ):
-                    # Invariant, borrowed from the payload rules above: a file
-                    # is never overwritten in silence. The owner was settled by
-                    # rank before this loop began; anyone else pointing at the
-                    # same destination says so and writes nothing.
-                    # Two guards, because a collision has two shapes. Within a
-                    # group, rank settled the owner before this loop began.
-                    # Across groups there is no rank to appeal to -- under
-                    # ``--group-by none`` each file is its own group -- so the
-                    # first writer of a destination in this run keeps it.
-                    owner = sidecar_owner.get(destination, it["path"])
-                    contender = sidecar_written.get(destination)
-                    if owner != it["path"] or contender is not None:
-                        logger.warning(
-                            "Group '%s': %s and %s share one sidecar destination (%s); "
-                            "writing %s's and skipping %s's.",
-                            stem,
-                            os.path.basename(contender or owner),
-                            os.path.basename(it["path"]),
-                            os.path.basename(destination),
-                            os.path.basename(contender or owner),
-                            os.path.basename(it["path"]),
-                        )
-                    else:
-                        sidecar_written[destination] = it["path"]
-                        sidecar_context = doc_sidecar.SidecarContext(
-                            group_id=stem,
-                            part_label=resolve_part_label(
-                                it,
-                                multipage_present=multipage_present,
-                                relabelled_versions=relabelled_versions_frozen,
-                            ),
-                            group_files=sidecar_group_files,
-                            page_count=sidecar_page_count,
-                            page_number=it["page_num"] if it["part_kind"] == "page" else None,
-                        )
-                        sidecar_path = doc_sidecar.write_markdown_sidecar(
-                            merged, it, sidecar_context, cfg
-                        )
-                        if sidecar_path:
-                            logger.info(
-                                "Markdown sidecar written for %s.", os.path.basename(it["path"])
-                            )
+                if sidecars is not None:
+                    sidecars.write(merged, it, cfg, sidecar_written)
 
                 merged["_merge"] = report
+                file_translation = _file_translation(
+                    sent_label,
+                    group_translations,
+                    group_transcriptions,
+                    len(analyzed_paths) == 1,
+                )
+                _warn_if_too_long_for_comment(it["path"], file_translation)
                 # The UserComment is merged against this file's own comment,
                 # not the group's: variants share one AI block, but each keeps
                 # its own user text.
                 patch, patch_meta = build_canonical_patch(
-                    {**merged, "userComment": own_meta.get("userComment")}, cfg
+                    {
+                        **merged,
+                        "userComment": own_meta.get("userComment"),
+                        FILE_TRANSLATION_KEY: file_translation,
+                    },
+                    cfg,
                 )
                 # One decision for both write vehicles and the record flag --
                 # see the helper's docstring for why a gate must never touch
@@ -4837,23 +5486,21 @@ def process_manifest_stream(
                     )
 
                 results[it["path"]] = merged
-                usage = merged.get("_usage") or {}
                 item_payload: Dict[str, Any] = {
                     "result": merged,
                     "patch": decision.patch,
                     "patch_meta": patch_meta,
-                    "usage": {
-                        "prompt_tokens": usage.get("prompt_tokens"),
-                        "completion_tokens": usage.get("completion_tokens"),
-                        "total_tokens": usage.get("total_tokens"),
-                        "model": usage.get("model"),
-                    },
+                    "usage": _usage_summary(merged.get("_usage")),
                 }
                 if decision.suppressed:
                     # Says why the patch is empty, so an integration reading
                     # the record can tell "nothing to write" from "unreadable".
                     item_payload[utils.HYDRATION_FAILED_KEY] = True
-                item_payload.update(_item_record_fields(it))
+                placement = _item_record_fields(it)
+                if it["sidecar_path"]:
+                    placement["sidecar_path"] = it["sidecar_path"]
+                item_payload.update(placement)
+                files[it["path"]] = {"group": stem, **placement}
                 _emit(it["path"], "ok", item_payload)
                 emitted_ok.add(it["path"])
 
@@ -4913,6 +5560,7 @@ def process_manifest_stream(
     return {
         "results": results,
         "errors": errors,
+        "files": files,
         "groups_failed": failed_groups,
         "files_unsent": len(unsent_paths),
         "items_recorded": items_recorded,
