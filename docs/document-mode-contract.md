@@ -205,6 +205,8 @@ entirely:
 | `location` | flat map of the non-null members of `merged["location_guess"]` |
 | `analyzed_by` | see below |
 | `transcription_scope` | the literal `group`, only on the fallback path |
+| `translation_language` | `merged["translation"]["target_language"]`, only when this file has a translation section |
+| `translation_source_language` | `merged["translation"]["source_language"]` when known, only when this file has a translation section |
 
 `analyzed_by` is `"<provider display name> <model> (<analysis date>)"`, e.g.
 `Claude claude-sonnet-4-6 (2026-08-27)`. Provider from
@@ -231,6 +233,35 @@ label is not a key in it: the body's transcription section is the whole caption
 block under a bare `## Transcription` heading, and frontmatter carries
 `transcription_scope: group`. Honest about what it is rather than claiming an
 attribution that was never made.
+
+**Translation.** A translation pass (`--translate`) adds two optional keys to
+the record: `translations`, a map keyed by the same part labels as
+`transcriptions`, and `translation`, holding `target_language`,
+`source_language` (or null) and `notes`. When one applies to this file it
+follows the transcription section, which a translation never alters:
+
+```markdown
+## Translation (<target_language>) — <part label>
+
+<translations[part_label], verbatim>
+
+### Translator's notes
+
+- <translation["notes"][0]>
+```
+
+Attribution follows the transcription's. A file with its own part
+transcription gets `translations[part_label]` and nothing else; if its part is
+not in the map (already in the target language, say), it gets no translation
+section. On the fallback path the section is written only when `translations`
+holds exactly one entry, whatever its key, under a heading with no part label.
+No file ever carries another part's translation under its own name.
+
+`(<target_language>)` is left off the heading when the record names no target
+language. `### Translator's notes` appears only after a translation section
+and only when `notes` is non-empty, one bullet per note with its whitespace
+collapsed. Values of the wrong type are ignored, and a record with no
+`translations` renders exactly as it would without this feature.
 
 **YAML emitter.** No YAML dependency; the emitted subset does not need one.
 

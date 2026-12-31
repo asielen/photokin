@@ -3,6 +3,25 @@
 All notable changes to this project are documented here, in the style of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0]
+
+### Added
+
+- **`--translate LANG` translates the transcription after it is made.** Each
+  group with transcribed text gets one extra text-only model call, or
+  several for a very long document. Records
+  gain `translations` (a map keyed by part label) and `translation`
+  (`target_language`, `source_language`, `notes` and, when some parts were
+  not translated, `skipped_parts`). `caption` and `transcriptions` are never
+  altered. `--dry-run` and `--show-config` show the setting.
+- **The translation is written beside the transcription.** A Markdown
+  sidecar gets a `## Translation (<language>)` section per part, and `-w`
+  adds a `[Translation (<language>)]` section to the AI block of
+  `EXIF:UserComment`, after the analysis. Library callers set
+  `Config.translate_to`. A later `-w` run without `--translate` replaces the
+  whole AI block, so it removes the translation from the file. With `-r`, an
+  earlier translation is left out of the comment sent to the model.
+
 ## [0.9.1]
 
 ### Fixed

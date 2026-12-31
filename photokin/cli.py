@@ -1149,46 +1149,89 @@ def _given_sidecar_request(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _refuse_rename_mode_sidecar_flags(args: argparse.Namespace) -> None:
-    """Refuse ``-s`` and a non-off ``--sidecar-md`` beside any rename mode.
+def _given_translate_request(args: argparse.Namespace) -> str | None:
+    """Return the ``--translate`` request as a pasteable flag, or ``None``.
 
-    Every rename mode returns before analysis, so a transcript sidecar request
-    would be silently discarded -- the same reasoning
-    :func:`_refuse_generate_manifest_sidecar_flags` applies to
+    Args:
+        args: The parsed namespace.
+
+    Returns:
+        ``"--translate <language>"``, quoted when the language holds a space,
+        or ``None`` when the flag was not given.
+    """
+    if args.translate is None:
+        return None
+    language = args.translate.strip()
+    if not language or " " in language:
+        language = f'"{language}"'
+    return f"--translate {language}"
+
+
+def _validate_translate(args: argparse.Namespace) -> None:
+    """Strip ``--translate``'s language in place and refuse an empty one.
+
+    Args:
+        args: The parsed namespace.
+
+    Raises:
+        SystemExit: With code 2 when the value is empty or only whitespace.
+    """
+    if args.translate is None:
+        return
+    args.translate = args.translate.strip()
+    if not args.translate:
+        _exit_with_usage_error(*cli_messages.translate_language_is_empty())
+
+
+def _refuse_rename_mode_analysis_flags(args: argparse.Namespace) -> None:
+    """Refuse a sidecar or translation request beside any rename mode.
+
+    Every rename mode returns before analysis, so either request would be
+    silently discarded -- the same reasoning
+    :func:`_refuse_generate_manifest_analysis_flags` applies to
     ``--generate-manifest``.
 
     Args:
         args: The parsed namespace, before ``-s``'s expansion is written back.
 
     Raises:
-        SystemExit: With code 2 when a sidecar flag rides a rename mode.
+        SystemExit: With code 2 when such a flag rides a rename mode.
     """
     modes = _given_rename_modes(args)
-    requested = _given_sidecar_request(args)
-    if modes and requested is not None:
-        _exit_with_usage_error(*cli_messages.rename_with_sidecar(modes[0], requested))
+    if not modes:
+        return
+    for requested, verb in (
+        (_given_sidecar_request(args), "write"),
+        (_given_translate_request(args), "translate"),
+    ):
+        if requested is not None:
+            _exit_with_usage_error(
+                *cli_messages.rename_with_analysis_flag(modes[0], requested, verb)
+            )
 
 
-def _refuse_generate_manifest_sidecar_flags(args: argparse.Namespace) -> None:
-    """Refuse ``-s`` and a non-off ``--sidecar-md`` beside ``--generate-manifest``.
+def _refuse_generate_manifest_analysis_flags(args: argparse.Namespace) -> None:
+    """Refuse a sidecar or translation request beside ``--generate-manifest``.
 
-    A transcript sidecar is written from an analysis, and ``--generate-manifest``
+    Both are produced from an analysis, and ``--generate-manifest``
     exits before any model call -- the same reasoning
     :func:`_refuse_generate_manifest_write_flags` applies to ``-w`` and the dump
-    bundle. Before this guard the sidecar request was silently discarded, which
-    is exactly the inconsistency the other bundles' refusals exist to prevent.
+    bundle.
 
     Args:
         args: The parsed namespace, before ``-s``'s expansion is written back.
 
     Raises:
-        SystemExit: With code 2 when a sidecar flag rides the manifest run.
+        SystemExit: With code 2 when such a flag rides the manifest run.
     """
-    requested = _given_sidecar_request(args)
-    if requested is not None:
-        _exit_with_usage_error(
-            *cli_messages.generate_manifest_with_write_flag(requested, "write", requested)
-        )
+    for requested, verb in (
+        (_given_sidecar_request(args), "write"),
+        (_given_translate_request(args), "translate"),
+    ):
+        if requested is not None:
+            _exit_with_usage_error(
+                *cli_messages.generate_manifest_with_write_flag(requested, verb, requested)
+            )
 
 
 def _resolve_sidecar_bundle(args: argparse.Namespace) -> str:
@@ -1413,7 +1456,8 @@ def _build_show_config(args: argparse.Namespace) -> dict:
 
     Raises:
         SystemExit: With code 2 when ``-w`` or ``-s`` contradicts an explicit
-            flag beside it -- the same refusal a real run would give.
+            flag beside it, or ``--translate`` is empty -- the same refusal a
+            real run would give.
     """
     selected_provider: str | None
     try:
@@ -1423,6 +1467,7 @@ def _build_show_config(args: argparse.Namespace) -> dict:
 
     changeset_flag, exiftool_write = _resolve_write_bundle(args)
     sidecar_md = _resolve_sidecar_bundle(args)
+    _validate_translate(args)
 
     args.exiftool_write = exiftool_write
     ecfg = _resolve_exiftool_config(args)
@@ -1483,6 +1528,7 @@ def _build_show_config(args: argparse.Namespace) -> dict:
             "location": args.location_confidence_threshold,
         },
         "sidecar_md": sidecar_md,
+        "translate_to": args.translate,
         "update_vocab": not args.no_update_vocab,
         "changeset_requested": changeset_flag == "true",
         "exiftool": {
@@ -2033,6 +2079,20 @@ def _render_sidecar_clause(sidecar_md: str) -> str:
             "Document or Postcard (--sidecar-md auto)"
         )
     return "none (--sidecar-md off)"
+
+
+def _render_translate_clause(translate_to: str | None) -> str:
+    """Describe what ``--translate`` will add, for the plan summary.
+
+    Args:
+        translate_to: The target language, or ``None``.
+
+    Returns:
+        The language and the extra cost, or a ``none (...)`` clause.
+    """
+    if translate_to is None:
+        return "none (--translate not given)"
+    return f"into {translate_to}, one extra text-only model call per group with text"
 
 
 def _render_write_clause(
@@ -3229,6 +3289,16 @@ def main() -> None:
                  "-w and -v follow.",
         )
         ap.add_argument(
+            "--translate",
+            metavar="LANG",
+            default=None,
+            help="Translate each group's transcription into LANG, such as en or French "
+                 "(default: off). Adds one text-only model call per group with transcribed "
+                 "text; the transcription itself is never changed. The translation goes "
+                 "into the record, into the Markdown sidecar when one is written, and "
+                 "with -w into the AI analysis in EXIF:UserComment.",
+        )
+        ap.add_argument(
             "--max-images-per-call",
             type=int,
             default=defaults.max_images_per_call,
@@ -3562,7 +3632,7 @@ def main() -> None:
             # refusal lands in the results file.
             _refuse_mode_only_flags(args)
         _refuse_executor_dry_run(args)
-        _refuse_rename_mode_sidecar_flags(args)
+        _refuse_rename_mode_analysis_flags(args)
         if args.rename_finish is not None:
             _run_rename_finish(args.rename_finish)
             return
@@ -3609,6 +3679,7 @@ def main() -> None:
         # --- early validation ---
         if args.jpeg_quality < 1 or args.jpeg_quality > 100:
             ap.error("--jpeg-quality must be between 1 and 100")
+        _validate_translate(args)
 
         resolved = _resolve_input(args, argv)
         loaded_manifest: dict | None = None
@@ -3626,7 +3697,7 @@ def main() -> None:
         if args.generate_manifest:
             _refuse_generate_manifest_write_flags(args)
             _refuse_generate_manifest_verbose_flags(args)
-            _refuse_generate_manifest_sidecar_flags(args)
+            _refuse_generate_manifest_analysis_flags(args)
 
         # Before the write-bundle guards: an unwritable tag name is wrong however
         # the run is configured, and saying so is more use than "add --changeset
@@ -3716,6 +3787,7 @@ def main() -> None:
             group_by=args.group_by,
             page_grouping=args.page_grouping,
             sidecar_md=args.sidecar_md,
+            translate_to=args.translate,
             max_images_per_call=args.max_images_per_call,
             max_group_pages=args.max_group_pages,
             date_confidence_threshold=args.date_confidence_threshold,
@@ -3854,6 +3926,7 @@ def main() -> None:
             model=utils.resolve_model_for_provider(cfg),
             dry_run=args.dry_run,
             sidecars=_render_sidecar_clause(cfg.sidecar_md),
+            translation=_render_translate_clause(cfg.translate_to),
             suggested_command=suggested_command,
             albums=tuple(album_plan_lines(buckets)),
         )

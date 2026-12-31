@@ -355,7 +355,7 @@ ExifTool reads the metadata a file already holds (`-r`) and writes the analysis 
 
 | Result field | Tag |
 |---|---|
-| `ai_caption` (the AI analysis) | `EXIF:UserComment`, below any note already there — a re-run replaces only its own earlier `[AI Analysis]` block |
+| `ai_caption` (the AI analysis) | `EXIF:UserComment`, below any note already there — a re-run replaces only its own earlier `[AI Analysis]` block. With `--translate`, the block also holds a `[Translation (<language>)]` section after the analysis |
 | `caption` (the verbatim transcription) | `XMP-dc:Description` |
 | `keywords` | `XMP-dc:Subject`, with each change also made to `XMP-lr:HierarchicalSubject` (which Lightroom reads first) and `IPTC:Keywords`. A hierarchical entry such as `People|Ruth` is kept as it is, and `Ruth` or `People` is never added beside it as a flat entry. A keyword IIM cannot store exactly — characters outside Latin, or longer than 64 bytes — goes to the two XMP tags only |
 | `title` | `XMP-dc:Title` |
@@ -438,6 +438,29 @@ photokin letter.jpg --sidecar-md all
 ```
 
 That writes `letter.md` beside `letter.jpg`. The frontmatter's exact shape and chunked-document details are covered under [Markdown transcript sidecars](#markdown-transcript-sidecars-for-documents) in Advanced usage.
+
+## Translating the transcription: --translate
+
+`--translate LANG` translates what was transcribed into another language. `LANG` is free text, such as `en`, `English` or `fr`.
+
+```bash
+photokin register/ -rs --translate en
+```
+
+Once a group's transcription is final, photokin makes one more text-only call for it. No images are sent, and a group with no transcribed text makes no call, so the extra cost is one text-only call per group with text. A very long document (over about 12,000 characters of transcription) is translated in several calls, split between pages. `caption` and `transcriptions` are never altered: the translation is always stored beside them.
+
+Each record of a translated group gains two keys:
+
+- `translations`: a map from part label (`"Front"`, `"Back"`, `"Page 1"`, ...) to that part's translation.
+- `translation`: an object with `target_language`, `source_language` and `notes`, plus `skipped_parts` when some parts were not translated, such as one already in the target language.
+
+The translation lands in three places:
+
+- The JSON or NDJSON output, always.
+- The Markdown sidecar, when one is written, as a `## Translation (<language>) — <part label>` section.
+- With `-w`, the AI block of `EXIF:UserComment`, as a `[Translation (<language>)]` section after the AI analysis. Your own note above the block is left alone. A later `-w` run without `--translate` rewrites the whole block and so removes the translation from the file.
+
+`--translate` needs a model call, so it is refused beside `--generate-manifest` and the rename modes.
 
 ## Managing API keys
 
@@ -592,6 +615,8 @@ Dear Mother,
 We arrived in Le Mans yesterday, tired but glad to be off the train at last.
 ```
 
+With [`--translate`](#translating-the-transcription---translate), a `## Translation (<language>) — <part label>` section follows the transcription, and the frontmatter gains `translation_language` and `translation_source_language`.
+
 A key with nothing to say is omitted — a file with no location guess writes no `location` key. When a chunked document's consolidation pass (see below) corrects a page number, `page` carries the corrected value and the filename's own number is kept alongside as `page_from_filename`. When nothing can be attributed to this file specifically, the body falls back to the whole group's caption block and the frontmatter marks it `transcription_scope: group`.
 
 A sidecar is derived output, the same as the JSON one `--output-sidecars` writes: a re-run overwrites it outright rather than merging with what's already there, unlike the caption block written into the image itself, which is merged section by section (see [Captions](#captions)).
@@ -669,6 +694,7 @@ If you are processing a large number of photos related to a single event, you ca
 | `--output-sidecars`        | Also write a per-photo sidecar JSON next to each image (default off) |
 | `--sidecar-md {off,auto,all}` | Also write a per-part Markdown transcript sidecar next to each image. `off`: nothing (default). `all`: every emitted file except crops. `auto`: only for a group whose category is `Document` or `Postcard` |
 | `-s`                       | Shorthand for `--sidecar-md auto`; combines with the other short flags as `-rws`. A `--sidecar-md` value that contradicts it is an error rather than a guess, and like `-w` and `-v` it is refused beside `--generate-manifest`, which makes no model call |
+| `--translate LANG`         | Translate each group's transcription into `LANG`, such as `en` or `French` (default: off). One extra text-only call per group with text; the transcription is never changed. See [Translating the transcription](#translating-the-transcription---translate) |
 | `--max-images-per-call N`  | Cap on images sent in one model call. A group whose payload exceeds it is split into contiguous chunks (a front/back pair is never split across chunks) plus one text-only consolidation call that merges the chunks' metadata and corrects page order; a group at or under it is unaffected (default 8, `0` disables chunking) |
 | `--generate-manifest PATH` | Write the manifest folder or single-photo input would be grouped into, then exit without calling the model (not valid with manifest input) |
 | `--batch-id ID`            | Identifier added to each record on the `.ndjson` streaming path, and used to name debug-dump files. It does not appear in the aggregate `.json` or on stdout |
@@ -866,7 +892,7 @@ Prints this build's contract as JSON and exits, before any input is required —
 
 ```json
 {
-  "version": "0.9.1",
+  "version": "0.10.0",
   "ndjson_schema_version": 3,
   "changeset_schema_version": 6,
   "canonical_tags": {
@@ -910,6 +936,7 @@ Prints this *invocation's* fully resolved settings as JSON and exits, before any
   "grouping": {"group_by": "object", "max_images_per_call": 8},
   "confidence_thresholds": {"date": 0.6, "date_min": 0.4, "location": 0.7},
   "sidecar_md": "off",
+  "translate_to": null,
   "update_vocab": true,
   "changeset_requested": false,
   "exiftool": {

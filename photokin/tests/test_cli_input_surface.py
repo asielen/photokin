@@ -1447,6 +1447,7 @@ class TestThePlanPrecedesTheFirstModelCall(_CliTestCase):
                 "  changeset : none (--changeset false)",
                 "  write     : none",
                 "  sidecars  : none (--sidecar-md off)",
+                "  translate : none (--translate not given)",
                 "  provider  : Claude",
                 f"  model     : {utils.resolve_claude_model('haiku')}",
                 # This run asked for nothing, so the block ends by naming the run

@@ -501,6 +501,18 @@ def sidecar_bundle_contradiction(value: str) -> UsageMessage:
     )
 
 
+def translate_language_is_empty() -> UsageMessage:
+    """``--translate`` was given an empty or whitespace-only language.
+
+    Returns:
+        The problem line and the remedy line, in that order.
+    """
+    return (
+        "`--translate` needs a target language, but the value given is empty.",
+        "name one, such as --translate en",
+    )
+
+
 def group_has_too_many_pages(group: str, pages: int, limit: int, others: int) -> UsageMessage:
     """A document holds more pages than one run will send as one object.
 
@@ -1071,6 +1083,9 @@ class RunPlan:
             clause. Stated on every run because a sidecar is a file created
             beside the user's images, and ``write`` speaks only for what
             ExifTool puts inside them.
+        translation: The rendered ``--translate`` clause, or a ``none (...)``
+            clause. Stated on every run because it decides whether each group
+            with text costs a second call.
         provider: The provider's display name.
         model: The concrete model string the adapter will send.
         dry_run: Whether the run stops after printing this.
@@ -1096,6 +1111,7 @@ class RunPlan:
     model: str
     dry_run: bool
     sidecars: str = "none (--sidecar-md off)"
+    translation: str = "none (--translate not given)"
     suggested_command: str | None = None
     albums: tuple[str, ...] = ()
 
@@ -1117,7 +1133,7 @@ class RunPlan:
         """Return the whole summary block as one multi-line string.
 
         Returns:
-            Eight rows, plus one under ``--dry-run`` and three more lines when a
+            Nine rows, plus one under ``--dry-run`` and three more lines when a
             command is being advised, emitted as a single log record so nothing
             can be interleaved into the middle of it.
         """
@@ -1139,6 +1155,7 @@ class RunPlan:
             # markdown file for every photo, and --dry-run -- which exists to
             # answer "what is about to be touched" -- could not preview it.
             ("sidecars", self.sidecars),
+            ("translate", self.translation),
             ("provider", self.provider),
             ("model", self.model),
         ]
@@ -1202,18 +1219,19 @@ def rename_mode_conflict(first: str, second: str) -> UsageMessage:
     )
 
 
-def rename_with_sidecar(mode: str, flag: str) -> UsageMessage:
-    """A transcript sidecar flag was given beside a rename mode, which makes no model call.
+def rename_with_analysis_flag(mode: str, flag: str, verb: str = "write") -> UsageMessage:
+    """A flag only an analysis can honor was given beside a rename mode.
 
     Args:
         mode: The rename-mode flag driving the run, such as ``--rename``.
-        flag: The sidecar flag as it was spelled, ``-s`` or ``--sidecar-md <value>``.
+        flag: The flag as it was spelled, such as ``-s`` or ``--translate en``.
+        verb: What that flag would have done -- ``"write"`` or ``"translate"``.
 
     Returns:
         The problem line and the remedy line, in that order.
     """
     return (
-        f"`{mode}` makes no model call, so `{flag}` has nothing to write.",
+        f"`{mode}` makes no model call, so `{flag}` has nothing to {verb}.",
         f"drop it; run {mode} and the analysis as two separate commands",
     )
 

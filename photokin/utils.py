@@ -236,6 +236,12 @@ def has_reviewed_date_keyword(keywords: list[str] | None) -> bool:
         kw.strip().lower() != inferred for kw in listed
     )
 
+#: The translation section a ``--translate -w`` run closes a file's
+#: ``EXIF:UserComment`` with (``canonical._translation_section``). Everything
+#: from its heading on is dropped from the comment forwarded to the model, so an
+#: earlier run's translation is never read back as evidence about the image.
+TRANSLATION_SECTION_RE = re.compile(r"^\[Translation \([^)\n]*\)\][ \t]*$", re.MULTILINE)
+
 @dataclass
 class Config:
     """Runtime configuration for an analysis run, with environment-variable defaults.
@@ -268,6 +274,9 @@ class Config:
     # every existing run byte-for-byte; "all"/"auto" are wired in core.py's
     # per-file emit loop, gated on SIDECAR_AUTO_CATEGORIES in "auto".
     sidecar_md: str = SIDECAR_MD_OFF
+    # Target language for the opt-in text-only translation pass (``--translate``);
+    # None leaves the pass off and makes no extra model call.
+    translate_to: str | None = None
     # Payload-size trigger for Phase 3 chunking, not document-specific: any
     # oversized group of parts chunks the same way. 0 disables chunking.
     max_images_per_call: int = 8
@@ -2361,7 +2370,10 @@ def combine_group_metadata(items_in_group: list[dict]) -> dict:
         if not city:       city = (meta.get("city") or "").strip() or None
         if not country:       country = (meta.get("country") or "").strip() or None
         if not user_comment:
-            user_comment = (meta.get("userComment") or "").strip() or None
+            user_comment = (
+                TRANSLATION_SECTION_RE.split(meta.get("userComment") or "", maxsplit=1)[0].strip()
+                or None
+            )
         if not instructions:
             instructions = (meta.get("instructions") or "").strip() or None
 

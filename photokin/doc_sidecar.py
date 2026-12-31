@@ -3,7 +3,8 @@
 The sidecar is a human-readable companion to the JSON analysis payload:
 YAML frontmatter carrying the same merged fields a researcher would want to
 filter or sort on, followed by a body whose transcription section is the
-verbatim text the model read off the page. It is meant to be read by a
+verbatim text the model read off the page, then its translation when the
+record carries one. It is meant to be read by a
 person, not re-parsed by photokin, so the frontmatter emitter below trades
 completeness for simplicity -- it only needs to round-trip through a
 person's eyes and, incidentally, through any real YAML parser.
@@ -16,8 +17,9 @@ module implements field-for-field.
 Code map:
 - SidecarContext        the per-file placement facts the emit loop supplies
 - write_markdown_sidecar   PUBLIC: write "<stem>.md" beside an image
-- _build_body              title/ai_caption/transcription body, plus the
-                           fallback flag frontmatter needs
+- _build_body              title/ai_caption/transcription/translation body,
+                           plus the frontmatter keys describing that text
+- _translation_section     this file's translation section and its keys
 - _build_frontmatter_lines the ordered, omit-if-empty frontmatter key list
 - _resolve_page_fields     page / page_from_filename / page_order_flags
 - _flat_location           non-null members of location_guess, in field order
@@ -34,7 +36,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, TypeGuard
 
 from . import utils
 
@@ -174,8 +176,8 @@ def write_markdown_sidecar(
     if md_path is None:
         return None
 
-    body, used_fallback = _build_body(merged, group_info.part_label, group_info.group_id)
-    frontmatter_lines = _build_frontmatter_lines(merged, item, group_info, config, used_fallback)
+    body, text_entries = _build_body(merged, group_info.part_label, group_info.group_id)
+    frontmatter_lines = _build_frontmatter_lines(merged, item, group_info, config, text_entries)
     content = "---\n" + "\n".join(frontmatter_lines) + "\n---\n\n" + body
 
     try:
@@ -203,8 +205,8 @@ def _build_body(
     merged: dict[str, Any],
     part_label: str,
     group_id: str,
-) -> tuple[str, bool]:
-    """Build the sidecar body and report whether the fallback path was used.
+) -> tuple[str, list[tuple[str, str]]]:
+    """Build the sidecar body and the frontmatter keys that describe its text.
 
     Args:
         merged: The post-merge record.
@@ -213,10 +215,11 @@ def _build_body(
             has none.
 
     Returns:
-        A tuple of the rendered body text (trailing newline included) and
-        whether the fallback (group-caption) transcription path was taken --
-        the caller needs that to decide whether to emit
-        ``transcription_scope: group``.
+        A tuple of the rendered body text (trailing newline included) and the
+        ``(key, value)`` frontmatter entries that depend on what the body
+        holds: ``transcription_scope: group`` on the fallback (group-caption)
+        path, and the translation language keys when a translation section was
+        written.
     """
     title = merged.get("title") or group_id
     lines = [f"# {title}"]
@@ -246,7 +249,89 @@ def _build_body(
     lines.append("")
     lines.append(transcription_text)
 
-    return "\n".join(lines) + "\n", used_fallback
+    text_entries = [("transcription_scope", "group")] if used_fallback else []
+    translation_lines, translation_entries = _translation_section(
+        merged, part_label, used_fallback
+    )
+
+    return "\n".join(lines + translation_lines) + "\n", text_entries + translation_entries
+
+
+def _translation_section(
+    merged: dict[str, Any],
+    part_label: str,
+    used_fallback: bool,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Build the translation section that belongs in one file's sidecar.
+
+    Attribution follows the transcription's: a file with its own part
+    transcription gets only that part's translation, and a fallback file gets
+    one only when the record holds exactly one, under an unlabelled heading.
+    Values of an unexpected type are ignored.
+
+    Args:
+        merged: The post-merge record, read for ``translations`` and
+            ``translation``.
+        part_label: This file's resolved part label.
+        used_fallback: Whether the transcription section is the group caption.
+
+    Returns:
+        A tuple of the body lines to append after the transcription and the
+        translation frontmatter entries, both empty when no translation
+        applies to this file.
+    """
+    translations = merged.get("translations")
+    if not isinstance(translations, dict):
+        return [], []
+    if used_fallback:
+        # A lone translation stands for the whole caption only when the caption
+        # is not itself assembled from several parts, some left untranslated.
+        transcriptions = merged.get("transcriptions")
+        covers_caption = len(translations) == 1 and not (
+            isinstance(transcriptions, dict) and len(transcriptions) > 1
+        )
+        text = next(iter(translations.values())) if covers_caption else None
+        label_suffix = ""
+    else:
+        text = translations.get(part_label)
+        label_suffix = f" — {part_label}"
+    if not _has_text(text):
+        return [], []
+
+    meta = merged.get("translation")
+    if not isinstance(meta, dict):
+        meta = {}
+    entries = [
+        (key, meta[field])
+        for key, field in (
+            ("translation_language", "target_language"),
+            ("translation_source_language", "source_language"),
+        )
+        if _has_text(meta.get(field))
+    ]
+    target = meta.get("target_language")
+    language_suffix = f" ({target})" if _has_text(target) else ""
+    lines = ["", f"## Translation{language_suffix}{label_suffix}", "", text]
+
+    notes = meta.get("notes")
+    if isinstance(notes, list):
+        # Whitespace is collapsed so a multi-line note stays one list item.
+        bullets = [f"- {' '.join(note.split())}" for note in notes if _has_text(note)]
+        if bullets:
+            lines += ["", "### Translator's notes", "", *bullets]
+    return lines, entries
+
+
+def _has_text(value: Any) -> TypeGuard[str]:
+    """Report whether *value* is a string with something other than whitespace.
+
+    Args:
+        value: Any value read from the record.
+
+    Returns:
+        ``True`` for a non-blank ``str``.
+    """
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _resolve_page_fields(
@@ -359,7 +444,7 @@ def _build_frontmatter_lines(
     item: dict[str, Any],
     group_info: SidecarContext,
     config: utils.Config,
-    used_fallback: bool,
+    text_entries: list[tuple[str, str]],
 ) -> list[str]:
     """Build the frontmatter as rendered ``key: value`` lines, contract order.
 
@@ -368,8 +453,8 @@ def _build_frontmatter_lines(
         item: The manifest grouping entry, read for ``path``.
         group_info: Structural placement of this file within its group.
         config: Run configuration, passed through to ``_analyzed_by``.
-        used_fallback: Whether ``_build_body`` fell back to the group caption;
-            when it did, ``transcription_scope: group`` is appended.
+        text_entries: The entries ``_build_body`` derived from the text it
+            wrote, appended last.
 
     Returns:
         One rendered line per surviving key, in contract table order. A key
@@ -419,8 +504,7 @@ def _build_frontmatter_lines(
 
     entries.append(("analyzed_by", _analyzed_by(merged, config)))
 
-    if used_fallback:
-        entries.append(("transcription_scope", "group"))
+    entries.extend(text_entries)
 
     return [f"{key}: {_yaml_value(value)}" for key, value in entries]
 

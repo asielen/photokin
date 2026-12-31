@@ -85,7 +85,7 @@ session showed:
 - **The photos were reduced copies**, so some doubts could not be settled at
   any zoom. The review prompt must be free to leave a marker in place.
 - **The finished document was one file for the whole set**, with people,
-  events and editor's notes. That is a third feature; see open question 4.
+  events and editor's notes. That is a third, later feature; see Decisions.
 
 ## 4. Part A: translation pass (0.10.0)
 
@@ -110,9 +110,13 @@ Two optional keys, mirroring `transcriptions`:
 "translation": {
   "target_language": "en",
   "source_language": "nl",
-  "notes": ["'voogden': sworn guardians appointed by the orphan chamber"]
+  "notes": ["'voogden': sworn guardians appointed by the orphan chamber"],
+  "skipped_parts": ["Back"]
 }
 ```
+
+`skipped_parts` is optional and lists the parts that were not translated, such
+as one already in the target language; it is left out when empty.
 
 `caption`, `transcriptions` and `ai_caption` are not touched. Keys in
 `translations` are validated against the group's part labels the same way
@@ -123,7 +127,9 @@ Two optional keys, mirroring `transcriptions`:
 - **NDJSON / JSON:** always, when the flag is on.
 - **Markdown sidecar:** a `## Translation (<language>) — <part label>` section
   after the transcription, and `translation_language` in the frontmatter.
-- **Image tags (`-w`):** not written in this release. See open question 1.
+- **Image tags (`-w`):** written into the AI block of `EXIF:UserComment`, as a
+  `[Translation (<language>)]` section after the AI analysis. It is part of the
+  block a re-run replaces, so a note above the block is never touched.
 
 ### Prompt
 
@@ -148,6 +154,7 @@ Its rules:
 | `cli.py` | `--translate LANG`; plan line in `--dry-run` and `--print-config` (one extra call per group with text) |
 | `core.py` | `_run_translation(...)` beside `_run_consolidation`, sharing its tolerant parse and failure handling (a failed translation logs and leaves the record otherwise intact); called from `analyze_photo` and `analyze_group_parts`; usage added through `_sum_usages` |
 | `prompts_photo_ai/translation.txt` | new |
+| `canonical.py` | the `[Translation (<language>)]` section in the AI block of `EXIF:UserComment` |
 | `doc_sidecar.py` | translation section and frontmatter key |
 | `docs/document-mode-contract.md`, both READMEs, `CHANGELOG.md` | document the flag and keys (`test_docs_alignment` enforces the flag) |
 | `tests/test_translation_pass.py` | new: label validation, empty-text skip, failure leaves record intact, sidecar rendering, usage summing, flag off makes no call |
@@ -161,7 +168,7 @@ Phase 2 of Part A, after the inline pass works: `--translate en` with
 `--from-results run.ndjson` reads the `transcriptions` out of a previous
 results file and makes only the translation calls, with no image calls. The
 results file is the right source because it holds the per-part map and the
-part labels; image tags hold only the flattened caption. See open question 2.
+part labels; image tags hold only the flattened caption.
 
 ## 5. Part B: zoom review (0.11.0)
 
@@ -274,28 +281,27 @@ count against `max_images_per_call`.
   the crop does not settle it.
 - **Model-reported positions are wrong.** Bands are padded, and the
   marker-triggered fallback covers the whole page.
-- **Translation presented as source.** It lives under its own keys and its
-  own sidecar heading and is never merged into `caption`.
+- **Translation presented as source.** It lives under its own keys, its own
+  sidecar heading and its own labelled section of the AI block in
+  `UserComment`, and is never merged into `caption`.
 - **Strict-schema providers.** New optional keys must pass OpenAI strict
   mode the way `transcriptions` and `proposed_new_keywords` already do.
 - **Cost surprise on large folders.** Both flags are off by default and both
   appear in the `--dry-run` plan.
 
-## 7. Open questions
+## 7. Decisions
 
-1. **Should `-w` put the translation in the image file?** Recommended: not in
-   0.10.0. Later options are appending it to the AI block in `UserComment`,
-   or writing a language alternative of `XMP-dc:Description`.
-2. **What should after-the-fact translation read?** Recommended: a previous
-   results NDJSON. The alternative is the Markdown sidecars, which works
-   without a saved results file but only for runs that used `-s`.
-3. **One target language, or several per run?** Recommended: one.
-4. **Should photokin also assemble the combined document** the worked example
-   ended with (one Markdown file for the set, each page's transcription and
-   translation together, plus a glossary)? Recommended: a separate later
-   feature, built from the results file once Parts A and B exist. The
-   editor's notes on people and events in that document were research
-   across pages and are out of scope here.
+1. **`-w` writes the translation into the image file in 0.10.0**, as a
+   `[Translation (<language>)]` section in the AI block of `EXIF:UserComment`.
+   `XMP-dc:Description` stays transcription only.
+2. **After-the-fact translation reads a previous results file**
+   (`--from-results`).
+3. **One target language per run.**
+4. **The combined document is a later feature:** one Markdown file for the set,
+   each page's transcription and translation together plus a glossary, built
+   from the results file once Parts A and B exist. The editor's notes on
+   people and events in the worked example were research across pages and are
+   out of scope here.
 
 ## 8. Build order
 

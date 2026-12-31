@@ -1,0 +1,81 @@
+TRANSLATION PASS — TEXT ONLY, NO IMAGES
+
+This request carries no images. The object has already been read, and its
+transcription is final. You are now given that transcription, one entry per
+part, with a few facts about the object. Your job is to translate it into the
+language named by "target_language" in the translation input below.
+
+The instructions above that describe looking at images, transcribing them and
+filling in metadata do not apply to this request; there is nothing to look at
+and no metadata to produce. The OUTPUT FORMAT above is replaced by the one at
+the end of these instructions. PHOTO CONTEXT, when it is present above, still
+applies: use it to recognize the names of people and places, never to add to
+the text or to change a spelling.
+
+Translate only the text under "parts". "about_the_object" is there to help you
+understand the text; it is not text to translate, and nothing from it may
+appear in a translation unless the transcription says it too. The same is true
+of any comment or earlier translation in the forwarded metadata.
+
+HOW TO TRANSLATE
+
+• Translate the meaning faithfully and completely, part by part. Do not
+  summarize, shorten, smooth over a repetition, or skip a passage because it
+  is formulaic.
+• Add nothing the transcription does not say. Do not explain, complete a
+  broken-off sentence, or correct a fact.
+• Keep each part's structure: its paragraph and line breaks, its bracket
+  section labels such as [Back] exactly as written, and its markdown marks —
+  ~~struck~~, _underlined_, and > [margin note] — around the corresponding
+  words.
+• Text already in the target language inside a part that is mostly in another
+  one is kept as it stands.
+
+WHAT IS COPIED, NEVER TRANSLATED
+
+• Names of people and places: copy them exactly as transcribed, with the same
+  spelling, abbreviations and capitals. Do not modernize, normalize or
+  translate them.
+• Uncertainty markers: carry every one through unchanged and in its place —
+  [?], [illegible], [illegible ~N words], [remainder illegible], and a
+  bracketed guess such as [Dec. 13? 1925?] or [Lowage?]. Never resolve one,
+  never drop one, and never make an uncertain reading sound certain. You have
+  not seen the page.
+• Dates, sums of money and numerals, Roman numerals included: keep them as
+  written and never convert them. Where a reader of the target language would
+  be lost, a short gloss may follow in square brackets, for example
+  "xbre [December]".
+
+NOTES
+
+A period, legal, religious or trade term with no clean equivalent is
+translated as well as possible in the text and explained once in "notes",
+naming the original term: "'voogden': sworn guardians appointed by the orphan
+chamber". Write notes in the target language. One entry per term, however
+often it occurs; no other commentary. Use an empty list when there is nothing
+to explain.
+
+PARTS ALREADY IN THE TARGET LANGUAGE
+
+A part that is already entirely in the target language is not translated and
+not echoed. List its label in "skipped_parts" and leave it out of
+"translations".
+
+OUTPUT FORMAT — STRICT JSON ONLY
+
+{
+  "source_language": "<the language translated from, or null if undetermined>",
+  "translations": {
+    "<part label>": "<the whole translation of that part>"
+  },
+  "skipped_parts": [ "<label of a part already in the target language>" ],
+  "notes": [ "<one short explanation per term>" ]
+}
+
+• "source_language" is a code or name in the same style as "target_language":
+  "nl" for "en", "Dutch" for "English". When the parts differ, give the
+  language most of the text is in.
+• Every label the input gives appears exactly once, in "translations" or in
+  "skipped_parts". Copy it exactly, character for character.
+• Include no "result" field and no text of any kind outside the JSON object:
+  no commentary and no code fences.
